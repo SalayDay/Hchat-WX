@@ -9,7 +9,8 @@ import h.Hchat.ui.SimpleFeatureSettingsProvider
  * 悬浮底栏样式：Tab 果冻缩放、红点呼吸、红点颜色。
  *
  * 底栏由 `CustomBottomBarContent` 绘制，样式在绘制时直接读这里配置的偏好，
- * 所以本功能不需要安装任何 hook。
+ * 所以本功能不需要安装任何 hook —— 也因此**只在开启悬浮底栏时生效**，
+ * 微信原生底栏（`com.tencent.mm.ui.LauncherUIBottomTabView`）不会被这套样式影响。
  */
 class BottomBarStyleFeature : BaseFeature() {
     override fun featureId(): String = ID
@@ -32,6 +33,6 @@ class BottomBarStyleFeature : BaseFeature() {
 class BottomBarStyleSettingsProvider : SimpleFeatureSettingsProvider(
     BottomBarStyleFeature.ID,
     "底栏动效与红点",
-    "Tab 果冻缩放、红点呼吸光晕与红点配色",
+    "Tab 果冻缩放、红点呼吸光晕与配色（仅模块悬浮底栏，需先开启悬浮底栏）",
     FeatureSettingsProvider.CATEGORY_PRACTICAL
 )

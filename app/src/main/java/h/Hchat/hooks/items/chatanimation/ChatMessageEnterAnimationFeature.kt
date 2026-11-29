@@ -13,19 +13,25 @@ import h.Hchat.hooks.api.message.ChatAdapterBinding
 import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.preferences.HotConfig
 import h.Hchat.utils.KavaReflector
-import org.luckypray.dexkit.query.FindMethod
-import org.luckypray.dexkit.query.matchers.MethodMatcher
-import java.lang.reflect.Method
-import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.lang.reflect.Method
 
 /**
  * 聊天消息入场动效。
  *
- * 只在聊天列表**新建**一个 item View 时做动画（`convertView == null`）。
- * 复用 View 的滚动过程完全不碰，所以滑动不会被动画拖慢，
- * 也不会影响微信自己的 item 复用逻辑。
+ * 只对**新插入的最新一条消息**做动画：RecyclerView 复用 View 时不会误动，
+ * 滚动、重排、局部刷新也不会误动。判定逻辑见 [ChatAnimationBindGate]。
+ *
+ * 8.0.80 事实（dexsql 核对）：
+ * - 绑定入口是 `com.tencent.mm.ui.chatting.adapter.k#C0(qw5/s0,I)` →
+ *   `WxRecyclerAdapter#C0` → `qw5/r#h(...)`，由 `qw5.n0`/`SynchronizedAdapter` 的
+ *   `onBindViewHolder` 进入，两者都已在 [ChatAdapterBindLocator] 里覆盖。
+ * - `MMChattingListView#m` 里显式 `setItemAnimator(null)` + `setRecycledViewPool(new qw5.a(0x32))`：
+ *   没有 ItemAnimator 可用，且同类型 View 复用池有 50 个，所以「按 View 实例只动一次」
+ *   必然让新消息全部失效。
  */
 class ChatMessageEnterAnimationFeature : BaseFeature() {
     private var runtime: ChatMessageEnterAnimationRuntime? = null
@@ -56,10 +62,6 @@ class ChatMessageEnterAnimationFeature : BaseFeature() {
         DexInstallScheduler.schedule(ID, name()) { runtime?.install() == true }
     }
 
-    private fun logFeatureError(message: String, throwable: Throwable?) {
-        logError(message, throwable)
-    }
-
     companion object {
         const val ID = "chat_message_enter_animation"
     }
@@ -69,32 +71,23 @@ private class ChatMessageEnterAnimationRuntime(
     private val context: FeatureContext,
     private val logger: (String, Throwable?) -> Unit
 ) {
-    private val prefs = DexMethodCache.prefs(
-        context.hostContext(),
-        "Hchat_chat_enter_animation_cache"
-    )
-    private val cacheKey = DexMethodCache.runtimeKey(
-        context.hostContext(),
-        context.hostClassLoader()
-    )
-    private val animated = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
-    private val bindHitLogged = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 每个适配器一份判定状态：不同聊天页的适配器互不影响。 */
+    private val gates = Collections.synchronizedMap(WeakHashMap<Any, ChatAnimationBindGate>())
+
+    /** 正在播放入场动画的 View；动画结束前不做复位，避免被打断后停在半路。 */
+    private val animating = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+
     /** 同一轮绑定里两参/三参层层回调的深度，只在最外层播放动画。 */
     private val bindDepth = ThreadLocal<Int>()
+
     /** holder 类 → itemView 字段，避免每次绑定都遍历字段表。 */
-    private val itemViewFields = java.util.concurrent.ConcurrentHashMap<Class<*>, Any>()
+    private val itemViewFields = ConcurrentHashMap<Class<*>, Any>()
+
+    /** 适配器类 → `getItemCount()`，避免每次绑定都找方法。 */
+    private val itemCountMethods = ConcurrentHashMap<Class<*>, Any>()
+
+    private val bindHitLogged = AtomicBoolean(false)
     private var installed = false
-
-    fun enterBind(): Boolean {
-        val depth = bindDepth.get() ?: 0
-        bindDepth.set(depth + 1)
-        return depth == 0
-    }
-
-    fun exitBind() {
-        val depth = (bindDepth.get() ?: 1) - 1
-        if (depth <= 0) bindDepth.remove() else bindDepth.set(depth)
-    }
 
     private val enabled = HotConfig.flag(
         ChatMessageEnterAnimationFeature.ID,
@@ -108,13 +101,23 @@ private class ChatMessageEnterAnimationRuntime(
         )
     }
 
+    fun enterBind(): Boolean {
+        val depth = bindDepth.get() ?: 0
+        bindDepth.set(depth + 1)
+        return depth == 0
+    }
+
+    fun exitBind() {
+        val depth = (bindDepth.get() ?: 1) - 1
+        if (depth <= 0) bindDepth.remove() else bindDepth.set(depth)
+    }
+
     @Synchronized
     fun install(): Boolean {
         if (installed) return true
         // 聊天列表是 RecyclerView 架构（ChattingDataAdapterV3），没有 getView 调用点。
-        // 也不能挂适配器自己被混淆的 per-item 回调（实测挂到 k#C0 也没被调用）。
-        // 真正执行的是继承链上最派生的 onBindViewHolder（含 payload 三参），
-        // 所以定位器会返回链上全部重载，运行时再用适配器类过滤 thisObject。
+        // RecyclerView 走 onBindViewHolder(holder, position, payloads)，虚分发命中
+        // 继承链上最派生的同步基类，所以定位器返回链上全部重载，运行时按适配器实例过滤。
         val binding = ChatAdapterBindLocator.locate(context, logger) ?: run {
             logger("消息入场动效：未定位到聊天绑定方法", null)
             return false
@@ -150,13 +153,12 @@ private class ChatMessageEnterAnimationRuntime(
     ) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
             if (!binding.matches(chain.thisObject)) return chain.proceed()
-            if (!runtime.enabled()) return chain.proceed()
             // 两参与 payload 三参会在同一轮绑定里层层回调，只在最外层处理，
             // 否则每条消息要跑好几遍反射。
             val outermost = runtime.enterBind()
             try {
                 val result = chain.proceed()
-                if (outermost) runtime.handleBind(chain.args.toTypedArray())
+                if (outermost) runtime.handleBind(chain.thisObject, chain.args)
                 return result
             } finally {
                 runtime.exitBind()
@@ -166,32 +168,69 @@ private class ChatMessageEnterAnimationRuntime(
 
     fun destroy() {
         installed = false
-        animated.clear()
+        restoreAll()
+        gates.clear()
+        animating.clear()
+        bindDepth.remove()
     }
 
     /**
-     * 只对**首次出现在屏幕上的** item 做动画。
+     * 绑定完成后的处理。
      *
-     * 用 `animated` 弱表记住已经动画过的 View：滚动回流时同一个 View 不会再动，
-     * 所以滑动过程零额外开销，也不会出现「滚动时消息反复弹出」。
+     * 每次绑定都会走到这里（含复用与局部刷新），所以这里必须显式复位，
+     * 否则复用的 View 会把上一次动画的 alpha / translationY 带到别的消息上。
      */
-    private fun handleBind(args: Array<Any?>) {
-        if (!enabled()) return
-        val started = h.Hchat.utils.SlowPathLog.now()
+    fun handleBind(adapter: Any?, args: List<Any?>) {
+        if (!enabled()) {
+            restoreAll()
+            return
+        }
         val holder = args.getOrNull(0) ?: return
         val view = holderItemView(holder) ?: return
-        if (animated.put(view, true) != null) return
-        animate(view)
-        if (bindHitLogged.compareAndSet(false, true)) {
-            logger("消息入场动效：绑定回调已命中并播放动画（首次）", null)
+        val position = args.getOrNull(1) as? Int ?: return
+        val owner = adapter ?: return
+        val count = adapterItemCount(owner)
+        if (count <= 0) {
+            reset(view)
+            return
         }
-        h.Hchat.utils.SlowPathLog.report(
-            "chatanim.bind",
-            h.Hchat.utils.SlowPathLog.elapsedSince(started),
-            SLOW_BIND_MS,
-            "消息入场动效绑定处理",
-            holder.javaClass.simpleName
-        )
+        val gate = gateFor(owner)
+        val decision = gate.onBind(position, count)
+        if (gate.hasPendingInsert()) expireAfterLayout(view, gate)
+        if (decision == ChatAnimationBindGate.Decision.ANIMATE) {
+            animate(view)
+            if (bindHitLogged.compareAndSet(false, true)) {
+                logger("消息入场动效：新消息已绑定并播放动画（首次）", null)
+            }
+        } else {
+            reset(view)
+        }
+    }
+
+    private fun gateFor(adapter: Any): ChatAnimationBindGate =
+        gates[adapter] ?: ChatAnimationBindGate().also { gates[adapter] = it }
+
+    /**
+     * 本轮布局结束后丢弃未兑现的入场机会。
+     *
+     * 新消息插入时如果最新一行在屏幕外（用户正在翻旧消息），RecyclerView 不会绑定它；
+     * 不设过期的话，之后某次普通滚动绑定到末位时会突然多出一个动画。
+     */
+    private fun expireAfterLayout(view: View, gate: ChatAnimationBindGate) {
+        view.post { gate.expirePending() }
+    }
+
+    private fun adapterItemCount(adapter: Any): Int {
+        val method = itemCountMethod(adapter.javaClass) ?: return -1
+        return (KavaReflector.invoke(method, adapter) as? Number)?.toInt() ?: -1
+    }
+
+    private fun itemCountMethod(adapterClass: Class<*>): Method? {
+        itemCountMethods[adapterClass]?.let { return it as? Method }
+        val found = KavaReflector.findMethodRecursive(adapterClass, "getItemCount")
+            ?.takeIf { it.parameterCount == 0 && it.returnType == Integer.TYPE }
+        itemCountMethods[adapterClass] = found ?: NONE
+        return found
     }
 
     private fun holderItemView(holder: Any): View? {
@@ -209,12 +248,14 @@ private class ChatMessageEnterAnimationRuntime(
             if (found != null) break
             current = current.superclass
         }
-        itemViewFields[holderClass] = found ?: NONE_FIELD
+        itemViewFields[holderClass] = found ?: NONE
         return found
     }
 
     private fun animate(view: View) {
         val distance = view.resources.displayMetrics.density * START_OFFSET_DP
+        view.animate().cancel()
+        animating[view] = true
         view.alpha = 0f
         view.scaleX = START_SCALE
         view.scaleY = START_SCALE
@@ -226,14 +267,51 @@ private class ChatMessageEnterAnimationRuntime(
             .translationY(0f)
             .setDuration(DURATION_MS)
             .setInterpolator(OvershootInterpolator(1.15f))
+            .withEndAction {
+                animating.remove(view)
+                applyDefault(view)
+            }
             .start()
     }
+
+    /**
+     * 非入场行一律复位。
+     *
+     * 已经在本轮动画里的 View 不打断，只清理上一轮遗留的变换。
+     */
+    private fun reset(view: View) {
+        if (animating.containsKey(view)) return
+        if (isDefault(view)) return
+        view.animate().cancel()
+        applyDefault(view)
+    }
+
+    private fun isDefault(view: View): Boolean =
+        view.alpha == 1f && view.scaleX == 1f && view.scaleY == 1f && view.translationY == 0f
+
+    private fun applyDefault(view: View) {
+        view.alpha = 1f
+        view.scaleX = 1f
+        view.scaleY = 1f
+        view.translationY = 0f
+    }
+
+    /** 关闭开关 / 功能销毁时，把还在动画或残留变换的 View 全部还原。 */
+    private fun restoreAll() {
+        val snapshot = synchronized(animating) { animating.keys.toList() }
+        if (snapshot.isEmpty()) return
+        for (view in snapshot) {
+            runCatching {
+                view.animate().cancel()
+                applyDefault(view)
+            }
+        }
+        animating.clear()
+    }
+
     private companion object {
-        const val CACHE_KEY = "chat_bind_v2"
-        /** 字段扫描的负结果哨兵：ConcurrentHashMap 不能存 null。 */
-        val NONE_FIELD = Any()
-        /** 单次绑定处理超过这个耗时就记一条慢路径日志。 */
-        const val SLOW_BIND_MS = 8L
+        /** 字段/方法扫描的负结果哨兵：ConcurrentHashMap 不能存 null。 */
+        val NONE = Any()
         const val DURATION_MS = 200L
         const val START_SCALE = 0.90f
         const val START_OFFSET_DP = 8f

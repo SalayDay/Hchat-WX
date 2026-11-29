@@ -1,10 +1,10 @@
 package h.Hchat.hooks.items.theme
 
 import android.app.Activity
-import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import io.github.libxposed.api.XposedInterface
 import h.Hchat.event.Events
 import h.Hchat.hooks.core.BaseFeature
@@ -12,18 +12,44 @@ import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.utils.KavaReflector
+import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 聊天界面沉浸化。
  *
- * 把聊天页的标题栏（ActionBar 一类）和输入面板（ChatFooter）背景清成透明，
- * 让「全局背景」能从聊天页透出来，同时把聊天窗口自身的底色也清掉。
+ * ## 8.0.80 旧实现为什么完全看不到变化
  *
- * **没有**把消息列表改成 `clipToPadding=false` 让它从栏下穿过：那需要按版本拿到
- * 列表真实 id 与栏高度做 padding 补偿，盲改会把消息顶到栏上或留出空洞。
- * 这一版只做「栏透明 + 窗口透明」，视觉上已经是三者同底，且不动物流。
+ * 1. 旧实现挂的是 `ChattingUI#onResume`。8.0.80 的 `ChattingUI` 只是壳：
+ *    它的 `onResume` 只有 141 个 opcode，全是埋点和插件回调，真正的聊天界面在
+ *    `ChattingUIFragment` 里（`ChattingUI#onCreate` 先用 `r/p/y_.xml` 放一个透明占位，
+ *    再挂 fragment），所以 onResume 不是“聊天气泡/标题栏已经就绪”的可靠时机。
+ * 2. 标题栏识别错了层。8.0.80 聊天页标题栏来自资源 `r/p/bb.xml`：
+ *    `androidx.appcompat.widget.ActionBarContainer`（id `0x7f0a00d2`）里再套一个
+ *    `androidx.appcompat.widget.Toolbar`（id `0x7f0a00ce`，style `?7f0405d2`）。
+ *    可见底色在 **Toolbar** 上，旧实现只把外层 ActionBarContainer 清透明，
+ *    里面那层照样是实心，所以肉眼看不出变化。
+ * 3. 输入面板 `com.tencent.mm.pluginsdk.ui.chat.ChatFooter`（`r/p/ss.xml`，
+ *    id `0x7f0a4be6`）自己把背景打在内部子 View 上（`ChatFooter#W1/E/I2/X0/Y0/p2/y2`
+ *    等共 26 处 `setBackground*`），只清最外层 ChatFooter 等于没清。
+ * 4. 聊天页还有自己的壁纸层 `com.tencent.mm.ui.chatting.ChattingImageBGView`
+ *    （`r/p/t2.xml`，id `0x7f0a0f6d`，fill_parent + centerCrop）。即便栏透明了，
+ *    看到的也只是这层壁纸，和原来几乎一样，于是“开了没效果”。
+ *
+ * ## 现在的做法
+ *
+ * - 和全局背景共用稳定锚点：`com.tencent.mm.ui.MMFragmentActivity#onResume`
+ *   （8.0.80 里 `ChattingUI#onResume` 会 `invoke-super MMFragmentActivity#onResume`，
+ *   所有微信 Activity 都从它继承，类名未混淆）。
+ * - 按“精确类名 + 位置”识别标题栏/输入面板（见 [ThemeSurfacePolicy.classifyChatBar]），
+ *   不再用 `contains("ActionBar")` 这种会把 `ActionBarOverlayLayout` 也算进去的粗匹配。
+ * - 命中后清理**栏内部**占一半面积以上的纯色 ViewGroup（Toolbar/面板底色），
+ *   输入框、按钮这类叶子控件不动。
+ * - 只有在「全局背景」开着且真的选了背景图时，才把聊天页壁纸层透明化、
+ *   清掉聊天页满屏底色，让背景图透出来；否则保持微信原样，避免把页面变成纯色。
+ * - 关闭开关后返回页面即还原，不需要重启微信；日志会明确写出来。
  */
 class ChatImmersionFeature : BaseFeature() {
     private var runtime: ChatImmersionRuntime? = null
@@ -62,7 +88,12 @@ class ChatImmersionFeature : BaseFeature() {
         const val ID = "chat_immersion"
         const val KEY_ENABLED = "enabled"
         const val DEFAULT_ENABLED = false
-        const val CHATTING_UI = "com.tencent.mm.ui.chatting.ChattingUI"
+
+        /**
+         * 8.0.80 所有页面的公共基类；`ChattingUI#onResume` 的第一条指令就是
+         * `invoke-super Lcom/tencent/mm/ui/MMFragmentActivity;->onResume()V`。
+         */
+        const val BASE_ACTIVITY = "com.tencent.mm.ui.MMFragmentActivity"
     }
 }
 
@@ -71,29 +102,42 @@ private class ChatImmersionRuntime(
     private val logger: (String, Throwable?) -> Unit
 ) {
     private val prefs = context.configStore().getFeaturePrefs(ChatImmersionFeature.ID)
-    private val originals = Collections.synchronizedMap(
-        WeakHashMap<View, Drawable?>()
+    private val globalBackgroundPrefs =
+        context.configStore().getFeaturePrefs(GlobalBackgroundFeature.ID)
+
+    private val originals = Collections.synchronizedMap(WeakHashMap<View, Drawable?>())
+    private val originalAlphas = Collections.synchronizedMap(WeakHashMap<View, Float>())
+    private val layoutListeners = Collections.synchronizedMap(
+        WeakHashMap<View, WeakReference<ViewTreeObserver.OnGlobalLayoutListener>>()
     )
+    private val reapplyScheduled =
+        Collections.synchronizedMap(WeakHashMap<View, AtomicBoolean>())
+    private val logged = Collections.synchronizedSet(HashSet<String>())
     private var installed = false
 
     fun install(): Boolean {
         if (installed) return true
-        val chattingUi = KavaReflector.loadClass(
-            ChatImmersionFeature.CHATTING_UI,
+        val baseActivity = KavaReflector.loadClass(
+            ChatImmersionFeature.BASE_ACTIVITY,
             context.hostClassLoader()
         ) ?: run {
-            logger("聊天沉浸式：找不到 ChattingUI", null)
+            logger("聊天沉浸式：找不到 ${ChatImmersionFeature.BASE_ACTIVITY}", null)
             return false
         }
-        val method = KavaReflector.findMethodRecursive(chattingUi, "onResume")
+        val method = KavaReflector.findMethodRecursive(baseActivity, "onResume")
             ?: run {
-                logger("聊天沉浸式：找不到 ChattingUI.onResume", null)
+                logger("聊天沉浸式：${ChatImmersionFeature.BASE_ACTIVITY} 没有 onResume", null)
                 return false
             }
         return runCatching {
             HookRegistry.get().hook(method, ResumeHooker(this))
             installed = true
-            logger("聊天沉浸式：已挂载 ChattingUI#onResume，开关 ${if (enabled()) "开" else "关"}", null)
+            logger(
+                "聊天沉浸式：已挂载 ${ChatImmersionFeature.BASE_ACTIVITY}#onResume，开关 " +
+                    "${if (enabled()) "开" else "关"}；标题栏=ActionBarContainer→Toolbar，" +
+                    "输入面板=ChatFooter（8.0.80 已核对，关闭开关后返回页面即恢复，无需重启微信）",
+                null
+            )
             true
         }.getOrElse {
             logger("聊天沉浸式 Hook 安装失败", it)
@@ -101,70 +145,172 @@ private class ChatImmersionRuntime(
         }
     }
 
-    private class ResumeHooker(private val runtime: ChatImmersionRuntime) : XposedInterface.Hooker {
+    private class ResumeHooker(private val runtime: ChatImmersionRuntime) :
+        XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
             val result = chain.proceed()
             val activity = chain.thisObject as? Activity ?: return result
-            activity.window?.decorView?.post { runtime.applyTo(activity) }
+            runtime.onActivityResumed(activity)
             return result
+        }
+    }
+
+    private fun onActivityResumed(activity: Activity) {
+        val decor = activity.window?.decorView as? ViewGroup ?: return
+        decor.post {
+            runCatching { applyTo(activity, decor) }.onFailure {
+                logger("聊天沉浸式：应用失败 (${activity.javaClass.name})", it)
+            }
         }
     }
 
     fun destroy() {
         installed = false
         originals.clear()
+        originalAlphas.clear()
+        layoutListeners.clear()
+        reapplyScheduled.clear()
     }
 
     private fun enabled(): Boolean =
         prefs.getBoolean(ChatImmersionFeature.KEY_ENABLED, ChatImmersionFeature.DEFAULT_ENABLED)
 
-    private fun applyTo(activity: Activity) {
-        val decor = activity.window?.decorView as? ViewGroup ?: return
+    /** 只有全局背景真的可用时才把聊天页壁纸层也透明化掉。 */
+    private fun globalBackgroundActive(): Boolean {
+        val enabled = globalBackgroundPrefs.getBoolean(
+            GlobalBackgroundFeature.KEY_ENABLED,
+            GlobalBackgroundFeature.DEFAULT_ENABLED
+        )
+        if (!enabled) return false
+        val path = globalBackgroundPrefs
+            .getString(GlobalBackgroundFeature.KEY_IMAGE, "")
+            .orEmpty()
+        return HchatAssetStore.exists(context.hostContext(), path)
+    }
+
+    private fun applyTo(activity: Activity, decor: ViewGroup) {
         if (!enabled()) {
             restore(activity, decor)
             return
         }
-        val targets = collectTargets(activity, decor)
-        if (targets.isEmpty()) return
-        // 只把栏本身透明化，让**聊天背景**从栏下透出来。
-        // 不清窗口/内容层底色：清了会露出系统窗口色（白色或黑色），
-        // 反而把微信自己的聊天壁纸盖掉，观感更差。
-        targets.forEach { view ->
-            if (!originals.containsKey(view)) originals[view] = view.background
-            view.setBackgroundColor(Color.TRANSPARENT)
+        if (activity.isFinishing) return
+        val immersivePage = globalBackgroundActive()
+        val hits = clearBars(activity, decor)
+        if (immersivePage) {
+            hideChatWallpapers(activity, decor)
+            ThemeViewSurfaces.clearOpaqueBackdrops(
+                activity,
+                decor,
+                originals,
+                context.hostClassLoader()
+            )
+        }
+        ensureLayoutListener(activity, decor)
+        logOnce(
+            "聊天沉浸式：${activity.javaClass.simpleName} 命中标题栏/输入面板 " +
+                "${hits.first}/${hits.second} 个；页面背景层=" +
+                (if (immersivePage) "已透明（全局背景已开启）" else "保留（全局背景未开启）")
+        )
+    }
+
+    /** @return 标题栏 / 输入面板 命中的栏数量。 */
+    private fun clearBars(activity: Activity, decor: ViewGroup): Pair<Int, Int> {
+        val screenHeight = activity.resources.displayMetrics.heightPixels
+        if (screenHeight <= 0) return 0 to 0
+        var titleBars = 0
+        var footers = 0
+        val location = IntArray(2)
+        traverse(decor) { view ->
+            if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) {
+                return@traverse
+            }
+            view.getLocationOnScreen(location)
+            val top = location[1]
+            val bottom = top + view.height
+            when (ThemeSurfacePolicy.classifyChatBar(
+                view.javaClass.name,
+                top,
+                bottom,
+                screenHeight
+            )) {
+                ThemeSurfacePolicy.KIND_TITLE_BAR -> {
+                    ThemeViewSurfaces.clearOpaqueBarContainers(
+                        view,
+                        originals,
+                        context.hostClassLoader()
+                    )
+                    titleBars++
+                }
+                ThemeSurfacePolicy.KIND_FOOTER -> {
+                    ThemeViewSurfaces.clearOpaqueBarContainers(
+                        view,
+                        originals,
+                        context.hostClassLoader()
+                    )
+                    footers++
+                }
+            }
+        }
+        return titleBars to footers
+    }
+
+    /**
+     * 聊天页壁纸层是 `ImageView`（`ChattingImageBGView`），清背景没用，只能把
+     * alpha 降到 0；关闭功能时按记录恢复原 alpha。
+     */
+    private fun hideChatWallpapers(activity: Activity, decor: ViewGroup) {
+        traverse(decor) { view ->
+            if (!ThemeSurfacePolicy.shouldHideChatWallpaper(view.javaClass.name)) return@traverse
+            if (view.alpha == 0f) return@traverse
+            synchronized(originalAlphas) {
+                if (!originalAlphas.containsKey(view)) originalAlphas[view] = view.alpha
+            }
+            view.alpha = 0f
+        }
+    }
+
+    private fun ensureLayoutListener(activity: Activity, decor: ViewGroup) {
+        val existing = synchronized(layoutListeners) { layoutListeners[decor]?.get() }
+        if (existing != null) return
+        val listener = ViewTreeObserver.OnGlobalLayoutListener {
+            if (!enabled()) return@OnGlobalLayoutListener
+            scheduleReapply(activity, decor)
+        }
+        runCatching { decor.viewTreeObserver.addOnGlobalLayoutListener(listener) }
+            .onSuccess { layoutListeners[decor] = WeakReference(listener) }
+            .onFailure { logger("聊天沉浸式：注册布局监听失败", it) }
+    }
+
+    private fun scheduleReapply(activity: Activity, decor: ViewGroup) {
+        val flag = synchronized(reapplyScheduled) {
+            reapplyScheduled.getOrPut(decor) { AtomicBoolean(false) }
+        }
+        if (!flag.compareAndSet(false, true)) return
+        decor.post {
+            flag.set(false)
+            if (!enabled() || activity.isFinishing) return@post
+            runCatching { applyTo(activity, decor) }
         }
     }
 
     private fun restore(activity: Activity, decor: ViewGroup) {
-        val snapshot = synchronized(originals) { originals.keys.toList() }
-        snapshot.forEach { view ->
-            if (originals.containsKey(view)) view.background = originals.remove(view)
+        val listener = synchronized(layoutListeners) { layoutListeners.remove(decor)?.get() }
+        if (listener != null) {
+            runCatching { decor.viewTreeObserver.removeOnGlobalLayoutListener(listener) }
         }
-    }
-
-    /**
-     * 找标题栏与输入面板：按类名特征识别，加上位置约束避开误伤
-     * （顶部 1/5 才算标题栏，底部 1/3 才算输入面板）。
-     */
-    private fun collectTargets(activity: Activity, decor: ViewGroup): List<View> {
-        val screenHeight = activity.resources.displayMetrics.heightPixels
-        val out = mutableListOf<View>()
-        traverse(decor) { view ->
-            val name = view.javaClass.name
-            if (view.height <= 0 || view.visibility != View.VISIBLE) return@traverse
-            val location = IntArray(2)
-            view.getLocationOnScreen(location)
-            val top = location[1]
-            val bottom = top + view.height
-            val isBar = name.contains("ActionBar", ignoreCase = true) ||
-                name.contains("MMTitle", ignoreCase = true)
-            val isFooter = name.contains("ChatFooter", ignoreCase = true)
-            when {
-                isBar && top < screenHeight / 5 -> out += view
-                isFooter && bottom > screenHeight * 2 / 3 -> out += view
+        synchronized(reapplyScheduled) { reapplyScheduled.remove(decor) }
+        ThemeViewSurfaces.restoreFor(originals, decor)
+        val alphas = synchronized(originalAlphas) { originalAlphas.keys.toList() }
+        for (view in alphas) {
+            val owned = try {
+                view === decor || view.rootView === decor
+            } catch (_: Throwable) {
+                false
             }
+            if (!owned) continue
+            val alpha = synchronized(originalAlphas) { originalAlphas.remove(view) } ?: continue
+            runCatching { view.alpha = alpha }
         }
-        return out
     }
 
     private fun traverse(root: View, visitor: (View) -> Unit) {
@@ -174,6 +320,10 @@ private class ChatImmersionRuntime(
                 traverse(root.getChildAt(index), visitor)
             }
         }
+    }
+
+    private fun logOnce(message: String) {
+        if (logged.add(message)) logger(message, null)
     }
 }
 

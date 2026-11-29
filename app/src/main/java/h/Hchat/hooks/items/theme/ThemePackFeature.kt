@@ -5,8 +5,10 @@ import h.Hchat.event.Events
 import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.preferences.HchatStorage
+import h.Hchat.utils.HLog
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -21,8 +23,12 @@ import java.util.zip.ZipOutputStream
  * 美化项分散在十几个 feature prefs 里，逐个字段挑出来维护成本太高，整目录打包
  * 既不会漏，也不需要每加一个美化开关就改一次导出逻辑。
  *
- * 导入后**必须重启微信**：FastKV 实例在进程内已缓存，覆盖文件不会让已打开的实例
- * 立即读到新值，热重载会拿到半新半旧的状态。
+ * 导入有两个必须保留的约束：
+ * 1. **每个条目都要“临时文件 + rename”落地**。FastKV 默认 mmap + A/B 双文件，进程内
+ *    已经打开的文件会继续按内存快照增量写；直接截断覆盖同一个 inode，导入内容随时会被
+ *    旧快照回写覆盖，重启后配置就变回导入前。rename 换的是目录项，旧实例写旧 inode，
+ *    新文件保持导入内容，重启后生效。
+ * 2. **导入后仍然必须重启微信**：当前进程里的 FastKV 实例不会重新读取文件。
  */
 class ThemePackFeature : BaseFeature() {
     private var bridgeReady = false
@@ -50,7 +56,7 @@ class ThemePackFeature : BaseFeature() {
     companion object {
         const val ID = "theme_pack"
         const val PICK_REQUEST_CODE = 0x484303
-        private const val MANIFEST = "manifest.json"
+        internal const val MANIFEST = "manifest.json"
         internal const val THEMES_DIR = "themes"
     }
 }
@@ -63,6 +69,9 @@ class ThemePackSettingsProvider : h.Hchat.ui.SimpleFeatureSettingsProvider(
 )
 
 object ThemePackManager {
+    private const val TAG = "[Hchat:ThemePack]"
+    private const val IMPORT_SUFFIX = ".importing"
+
     /** 导出当前配置；返回 zip 的绝对路径。 */
     fun export(context: Context): String? = runCatching {
         val root = HchatStorage.storageDir(context)
@@ -76,51 +85,90 @@ object ThemePackManager {
                 put("createdAt", System.currentTimeMillis())
                 put("schema", 1)
             }
-            zip.putNextEntry(ZipEntry("manifest.json"))
+            zip.putNextEntry(ZipEntry(ThemePackFeature.MANIFEST))
             zip.write(manifest.toString().toByteArray())
             zip.closeEntry()
             root.listFiles()?.forEach { file ->
                 if (file.isDirectory) {
                     if (file.name == ThemePackFeature.THEMES_DIR) return@forEach
                     addDirectory(zip, file, file.name)
-                } else if (!file.name.endsWith(".zip")) {
+                } else if (isExportableFile(file)) {
                     addFile(zip, file, file.name)
                 }
             }
         }
         target.absolutePath
-    }.getOrNull()
+    }.getOrElse {
+        HLog.e("$TAG 导出主题包失败: ${it.message}", it)
+        null
+    }
 
     /** 把主题包写回配置目录；返回成功写入的文件数。 */
-    fun import(context: Context, uri: android.net.Uri): Int = runCatching {
+    fun import(context: Context, uri: android.net.Uri): Int {
         val root = HchatStorage.storageDir(context)
         var written = 0
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            ZipInputStream(input.buffered()).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    val name = entry.name.replace('\\', '/')
-                    if (entry.isDirectory || name == "manifest.json") {
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                ZipInputStream(input.buffered()).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        val name = entry.name.replace('\\', '/')
+                        if (entry.isDirectory || !acceptEntry(name)) {
+                            zip.closeEntry()
+                            continue
+                        }
+                        if (writeEntry(File(root, name), zip)) written++
                         zip.closeEntry()
-                        continue
                     }
-                    // 只接受配置目录内的相对路径，防止 zip 里写 ../ 越界覆盖系统文件。
-                    if (name.contains("..") || name.startsWith("/") ||
-                        name.startsWith(ThemePackFeature.THEMES_DIR + "/")
-                    ) {
-                        zip.closeEntry()
-                        continue
-                    }
-                    val target = File(root, name)
-                    target.parentFile?.let { if (!it.isDirectory) it.mkdirs() }
-                    target.outputStream().use { output -> zip.copyTo(output) }
-                    written++
-                    zip.closeEntry()
                 }
-            }
+            } ?: HLog.e("$TAG 打不开主题包 Uri")
+        }.onFailure {
+            HLog.e("$TAG 导入主题包失败: ${it.message}", it)
         }
-        written
-    }.getOrDefault(0)
+        return written
+    }
+
+    /**
+     * 主题包条目白名单规则（纯字符串判断，便于 JVM 回归）。
+     *
+     * 只接受配置目录内的普通相对路径：拒绝绝对路径、`..` 越界、`themes/`（导出目录，
+     * 避免把整包又塞回素材目录）以及导入过程自己的临时文件。
+     */
+    internal fun acceptEntry(entryName: String): Boolean {
+        val name = entryName.replace('\\', '/')
+        if (name.isEmpty() || name == ThemePackFeature.MANIFEST) return false
+        if (name.startsWith("/") || name.startsWith(ThemePackFeature.THEMES_DIR + "/")) return false
+        if (name == ThemePackFeature.THEMES_DIR) return false
+        if (name.contains("..")) return false
+        if (name.endsWith(IMPORT_SUFFIX) || name.endsWith(".zip")) return false
+        return name.split('/').none { it.isEmpty() || it == "." }
+    }
+
+    private fun isExportableFile(file: File): Boolean =
+        !file.name.endsWith(".zip") && !file.name.endsWith(IMPORT_SUFFIX)
+
+    /**
+     * 先写同目录临时文件再 rename。
+     *
+     * @return 是否成功落盘。
+     */
+    private fun writeEntry(target: File, input: InputStream): Boolean {
+        val parent = target.parentFile
+        if (parent != null && !parent.isDirectory) parent.mkdirs()
+        val temp = File(parent, target.name + IMPORT_SUFFIX)
+        return runCatching {
+            temp.outputStream().use { output -> input.copyTo(output) }
+            if (temp.renameTo(target)) return@runCatching true
+            // 少数文件系统不允许 rename 覆盖已有文件：退化成删除后重命名。
+            if (target.exists() && !target.delete()) error("无法替换已有文件")
+            if (temp.renameTo(target)) return@runCatching true
+            error("无法写入目标文件")
+        }.getOrElse {
+            HLog.e("$TAG 写入主题包条目失败: ${target.name} ${it.message}", it)
+            runCatching { temp.delete() }
+            false
+        }
+    }
 
     private fun addDirectory(zip: ZipOutputStream, dir: File, prefix: String) {
         dir.listFiles()?.forEach { child ->
@@ -130,7 +178,8 @@ object ThemePackManager {
     }
 
     private fun addFile(zip: ZipOutputStream, file: File, entryName: String) {
-        // 导出时把素材里的绝对路径替换成相对路径，换机/换目录后仍能对上。
+        // 原样复制：素材本身由 HchatAssetStore 存成相对 Hchat 目录的路径，配置里的
+        // 绝对路径（旧版本/其它设备）由 HchatAssetStore.resolve 在读取时按文件名回退。
         zip.putNextEntry(ZipEntry(entryName))
         zip.write(file.readBytes())
         zip.closeEntry()

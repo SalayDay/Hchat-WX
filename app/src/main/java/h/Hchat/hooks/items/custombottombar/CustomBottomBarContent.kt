@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -150,10 +151,26 @@ private fun FloatingNavigationBar(
 ) {
     val backdrop = rememberViewBackdrop(sourceView)
     // 样式在绘制时直接读模块配置：底栏是模块自己的 Compose，不需要 hook 微信。
+    // 但 remember 无 key 会把首次读到的值永久固定，改设置后必须重进页面/重启才生效；
+    // 这里订阅该功能的偏好文件，改动即重建这几个值。
     val styleContext = sourceView.context
-    val jellyEnabled = remember { BottomBarStyleStore.jellyEnabled(styleContext) }
-    val breathEnabled = remember { BottomBarStyleStore.breathEnabled(styleContext) }
-    val badgeColor = remember { BottomBarStyleStore.badgeColor(styleContext) }
+    val stylePrefs = remember(styleContext) {
+        h.Hchat.preferences.HchatStorage.preferences(
+            styleContext.applicationContext ?: styleContext,
+            "Hchat_feature_" + BottomBarStyleStore.FEATURE_ID
+        )
+    }
+    var styleRevision by remember(stylePrefs) { mutableIntStateOf(0) }
+    DisposableEffect(stylePrefs) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            styleRevision++
+        }
+        stylePrefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { stylePrefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    val jellyEnabled = remember(styleRevision) { BottomBarStyleStore.jellyEnabled(styleContext) }
+    val breathEnabled = remember(styleRevision) { BottomBarStyleStore.breathEnabled(styleContext) }
+    val badgeColor = remember(styleRevision) { BottomBarStyleStore.badgeColor(styleContext) }
     val breathAlpha = rememberBadgeBreath(breathEnabled)
     val contentColor = if (isDarkMode()) Color(0xFFE8E8E8) else Color(0xFF202020)
     val selectedColor = MiuixTheme.colorScheme.primary

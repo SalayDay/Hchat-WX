@@ -10,17 +10,23 @@ import java.io.File
  *
  * 素材必须落成模块目录里的文件，不能只存 `content://` Uri：
  * 微信进程重启、SAF 授权失效后 Uri 就读不到了，而背景/字体是每次启动都要用的。
+ *
+ * 配置里优先存相对 `Hchat` 目录的路径；但主题包可能来自别的设备或 Android 多用户
+ * （例如 `/data/user/10/...`），绝对路径换机后必然失效，所以 [resolve] 还会按文件名
+ * 回退到本机素材目录。
  */
 object HchatAssetStore {
-    private const val DIR = "beautify_assets"
+    internal const val DIR = "beautify_assets"
     private const val MAX_IMAGE_BYTES = 24L * 1024L * 1024L
     private const val MAX_FONT_BYTES = 24L * 1024L * 1024L
 
     fun assetDir(context: Context): File {
-        val dir = File(HchatStorage.storageDir(context), DIR)
+        val dir = assetDir(HchatStorage.storageDir(context))
         if (!dir.isDirectory) dir.mkdirs()
         return dir
     }
+
+    internal fun assetDir(root: File): File = File(root, DIR)
 
     /**
      * 把 Uri 指向的图片复制进素材目录。
@@ -80,15 +86,33 @@ object HchatAssetStore {
     }.getOrNull()
 
     /** 把配置里存的相对路径解析成真实文件；不存在返回 null。 */
-    fun resolve(context: Context, stored: String?): File? {
+    fun resolve(context: Context, stored: String?): File? =
+        resolvePath(HchatStorage.storageDir(context), stored)
+
+    /**
+     * 纯路径解析（只依赖 java.io，便于 JVM 回归）。
+     *
+     * 规则：相对路径按配置目录解析并拒绝 `..` 越界；绝对路径先按原样找，找不到再按
+     * 文件名回退到 `Hchat/beautify_assets` 与配置目录。
+     */
+    internal fun resolvePath(root: File, stored: String?): File? {
         if (stored.isNullOrBlank()) return null
-        val file = if (File(stored).isAbsolute) File(stored) else File(HchatStorage.storageDir(context), stored)
-        return file.takeIf { it.isFile && it.length() > 0L }
+        val normalized = stored.trim().replace('\\', '/')
+        if (normalized.isEmpty()) return null
+        val absolute = File(normalized).isAbsolute || normalized.startsWith("/")
+        if (!absolute && normalized.split('/').any { it == ".." }) return null
+        val direct = if (absolute) File(normalized) else File(root, normalized)
+        if (isUsableFile(direct)) return direct
+        val fileName = File(normalized).name
+        if (fileName.isEmpty() || fileName == "." || fileName == "..") return null
+        return listOf(File(assetDir(root), fileName), File(root, fileName)).firstOrNull(::isUsableFile)
     }
 
+    private fun isUsableFile(file: File): Boolean = file.isFile && file.length() > 0L
+
     fun delete(context: Context, path: String?): Boolean {
-        if (path.isNullOrBlank()) return false
-        val file = File(path)
+        // 相对路径必须先解析成素材目录里的绝对路径，否则删除检查永远不通过。
+        val file = resolvePath(HchatStorage.storageDir(context), path) ?: return false
         // 只允许删素材目录里的文件，别让配置里的脏路径删到用户数据。
         if (!file.absolutePath.startsWith(assetDir(context).absolutePath)) return false
         return runCatching { file.delete() }.getOrDefault(false)
