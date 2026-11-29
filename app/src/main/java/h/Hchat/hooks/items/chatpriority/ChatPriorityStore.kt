@@ -65,7 +65,9 @@ internal class ChatPriorityStore(context: Context) {
             }
             !existed && current.size >= MAX_ENTRIES -> SetResult.MAX_REACHED
             else -> {
-                current[talker] = Entry(target, System.currentTimeMillis())
+                // 毫秒粒度下快速连点可能同 timestamp；强制全局递增，确保“最后设置”的顺序确定。
+                val nextSetAt = maxOf(System.currentTimeMillis(), (current.values.maxOfOrNull { it.setAt } ?: 0L) + 1L)
+                current[talker] = Entry(target, nextSetAt)
                 if (save(current)) SetResult.OK else SetResult.FAILED
             }
         }

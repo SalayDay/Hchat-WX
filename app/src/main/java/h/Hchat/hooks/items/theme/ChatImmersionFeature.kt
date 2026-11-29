@@ -1,6 +1,7 @@
 package h.Hchat.hooks.items.theme
 
 import android.app.Activity
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -123,7 +124,31 @@ private class ChatImmersionRuntime(
     /** 原状态栏颜色 / 原图标亮色标记，关闭功能时逐项还原。 */
     private val originalStatusBarColors = Collections.synchronizedMap(WeakHashMap<Activity, Int>())
     private val originalLightStatusBar = Collections.synchronizedMap(WeakHashMap<Activity, Boolean>())
+    /** Activity decor 被记住后，设置页同 Activity 叠层的偏好变化可以立即应用/还原。 */
+    private val activeDecors = Collections.synchronizedMap(WeakHashMap<Activity, WeakReference<ViewGroup>>())
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        val isImmersionKey = key == ChatImmersionFeature.KEY_ENABLED
+        val isBackgroundKey = key == GlobalBackgroundFeature.KEY_ENABLED || key == GlobalBackgroundFeature.KEY_IMAGE
+        if (!isImmersionKey && !isBackgroundKey) return@OnSharedPreferenceChangeListener
+        val entries = synchronized(activeDecors) { activeDecors.entries.mapNotNull { (activity, ref) ->
+            ref.get()?.let { activity to it }
+        } }
+        entries.forEach { (activity, decor) ->
+            decor.post {
+                if (activity.isFinishing || activity.isDestroyed) return@post
+                runCatching {
+                    if (enabled()) applyTo(activity, decor) else restore(activity, decor)
+                }.onFailure { logger("聊天沉浸式：设置变化应用失败 (${activity.javaClass.simpleName})", it) }
+            }
+        }
+    }
     private var installed = false
+
+    init {
+        prefs.registerOnSharedPreferenceChangeListener(settingsListener)
+        globalBackgroundPrefs.registerOnSharedPreferenceChangeListener(settingsListener)
+    }
 
     fun install(): Boolean {
         if (installed) return true
@@ -167,6 +192,7 @@ private class ChatImmersionRuntime(
 
     private fun onActivityResumed(activity: Activity) {
         val decor = activity.window?.decorView as? ViewGroup ?: return
+        activeDecors[activity] = WeakReference(decor)
         decor.post {
             runCatching { applyTo(activity, decor) }.onFailure {
                 logger("聊天沉浸式：应用失败 (${activity.javaClass.name})", it)
@@ -176,12 +202,23 @@ private class ChatImmersionRuntime(
 
     fun destroy() {
         installed = false
-        originals.clear()
-        originalAlphas.clear()
-        layoutListeners.clear()
-        reapplyScheduled.clear()
-        synchronized(originalStatusBarColors) { originalStatusBarColors.clear() }
-        synchronized(originalLightStatusBar) { originalLightStatusBar.clear() }
+        prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
+        globalBackgroundPrefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
+        val snapshot = synchronized(activeDecors) {
+            activeDecors.entries.mapNotNull { (activity, ref) -> ref.get()?.let { activity to it } }
+        }
+        val restoreAll = Runnable {
+            snapshot.forEach { (activity, decor) -> runCatching { restore(activity, decor) } }
+            activeDecors.clear()
+            originals.clear()
+            originalAlphas.clear()
+            layoutListeners.clear()
+            reapplyScheduled.clear()
+            originalStatusBarColors.clear()
+            originalLightStatusBar.clear()
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) restoreAll.run()
+        else mainHandler.post(restoreAll)
     }
 
     private fun enabled(): Boolean =
@@ -247,10 +284,12 @@ private class ChatImmersionRuntime(
         val screenHeight = activity.resources.displayMetrics.heightPixels
         val location = IntArray(2)
         var best: Int? = null
+        var bestView: View? = null
         var bestArea = 0L
         traverse(decor) { view ->
-            if (view.width <= 0 || view.height <= 0) return@traverse
-            if (view.height < screenHeight * 0.3f) return@traverse
+            // 不把 decor 本身、隐藏页、透明过渡层或 Hchat 自己的全屏设置遮罩当作内容底色。
+            if (view === decor || !view.isShown || view.alpha < 0.85f || isModuleOverlay(view)) return@traverse
+            if (view.width <= 0 || view.height <= 0 || view.height < screenHeight * 0.3f) return@traverse
             val color = (view.background as? ColorDrawable)?.color ?: return@traverse
             if (Color.alpha(color) < 0xF0) return@traverse
             // 跳过标题栏自己：用标题栏的颜色去配标题栏，只会把原来的断层固化下来。
@@ -266,10 +305,13 @@ private class ChatImmersionRuntime(
             if (area > bestArea) {
                 bestArea = area
                 best = color
+                bestView = view
             }
         }
         best?.let {
-            colorSource = "content"
+            val sourceView = bestView
+            colorSource = "content:${sourceView?.javaClass?.simpleName ?: "?"}" +
+                ":id=${sourceView?.id ?: View.NO_ID}"
             return it
         }
         val themed = runCatching {
@@ -461,7 +503,12 @@ private class ChatImmersionRuntime(
         }
     }
 
+    private fun isModuleOverlay(view: View): Boolean =
+        (view.tag as? String)?.startsWith("Hchat:") == true
+
     private fun traverse(root: View, visitor: (View) -> Unit) {
+        // Hchat 设置页与切页 scrim 叠在微信 decor 上，不能参与微信内容取色或被清背景。
+        if (isModuleOverlay(root)) return
         visitor(root)
         if (root is ViewGroup) {
             for (index in 0 until root.childCount) {

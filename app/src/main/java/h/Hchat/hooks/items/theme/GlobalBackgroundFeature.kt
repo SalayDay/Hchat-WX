@@ -5,7 +5,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
+import android.content.SharedPreferences
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -121,6 +125,30 @@ private class GlobalBackgroundRuntime(
     private val logger: (String, Throwable?) -> Unit
 ) {
     private val prefs = context.configStore().getFeaturePrefs(GlobalBackgroundFeature.ID)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val activeDecors = Collections.synchronizedMap(WeakHashMap<Activity, WeakReference<ViewGroup>>())
+    /** 设置页是同 Activity 的 decor 叠层，不会触发 onResume；监听偏好变化直接更新现有页面。 */
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key !in setOf(
+                GlobalBackgroundFeature.KEY_ENABLED,
+                GlobalBackgroundFeature.KEY_IMAGE,
+                GlobalBackgroundFeature.KEY_BLUR,
+                GlobalBackgroundFeature.KEY_DIM
+            )
+        ) return@OnSharedPreferenceChangeListener
+        val current = synchronized(activeDecors) {
+            activeDecors.entries.mapNotNull { (activity, ref) -> ref.get()?.let { activity to it } }
+        }
+        current.forEach { (activity, decor) -> decor.post {
+            if (activity.isFinishing || activity.isDestroyed) return@post
+            runCatching {
+                if (enabled() && HchatAssetStore.exists(context.hostContext(), imagePath())) applyTo(activity, decor)
+                else restore(decor, removeBackgroundView(decor))
+            }.onFailure { logger("全局背景：设置变化应用失败 (${activity.javaClass.simpleName})", it) }
+        } }
+    }
+
+    init { prefs.registerOnSharedPreferenceChangeListener(settingsListener) }
 
     /** 我们自己插进去的背景层；key 是 decor，value 用弱引用避免把 Activity 钉住。 */
     private val backgroundViews =
@@ -187,6 +215,7 @@ private class GlobalBackgroundRuntime(
 
     private fun onActivityResumed(activity: Activity) {
         val decor = activity.window?.decorView as? ViewGroup ?: return
+        activeDecors[activity] = WeakReference(decor)
         decor.post {
             runCatching { applyTo(activity, decor) }.onFailure {
                 logger("全局背景：应用失败 (${activity.javaClass.name})", it)
@@ -196,12 +225,23 @@ private class GlobalBackgroundRuntime(
 
     fun destroy() {
         installed = false
-        cachedBitmap = null
-        cachedKey = ""
-        originalBackgrounds.clear()
-        backgroundViews.clear()
-        layoutListeners.clear()
-        reapplyScheduled.clear()
+        prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
+        val snapshot = synchronized(activeDecors) {
+            activeDecors.entries.mapNotNull { (_, ref) -> ref.get() }
+        }
+        val cleanup = Runnable {
+            snapshot.forEach { decor ->
+                runCatching { restore(decor, removeBackgroundView(decor)) }
+            }
+            activeDecors.clear()
+            cachedBitmap = null
+            cachedKey = ""
+            originalBackgrounds.clear()
+            backgroundViews.clear()
+            layoutListeners.clear()
+            reapplyScheduled.clear()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) cleanup.run() else mainHandler.post(cleanup)
     }
 
     private fun enabled(): Boolean =
@@ -599,10 +639,25 @@ internal object ThemeViewSurfaces {
     }
 
     fun clearBackground(view: View, cleared: MutableMap<View, Drawable?>) {
+        val current = view.background
+        if (current == null) return
         synchronized(cleared) {
-            if (!cleared.containsKey(view)) cleared[view] = view.background
+            if (!cleared.containsKey(view)) {
+                // View.setBackgroundColor mutates an existing ColorDrawable in place;
+                // saving the original reference would therefore save the transparent replacement too.
+                val snapshot = runCatching {
+                    current.constantState?.newDrawable(view.resources)?.mutate()
+                }.getOrNull() ?: when (current) {
+                    is ColorDrawable -> ColorDrawable(current.color)
+                    else -> null
+                }
+                // Unknown mutable drawable without ConstantState: leave it untouched rather than corrupt
+                // the only copy we would need to restore when the feature is turned off.
+                if (snapshot == null) return
+                cleared[view] = snapshot
+            }
         }
-        if (view.background != null) view.setBackgroundColor(Color.TRANSPARENT)
+        view.setBackgroundColor(Color.TRANSPARENT)
     }
 
     /** 只还原属于这个 decor 的 View，避免跨页面误改。 */
@@ -621,6 +676,9 @@ internal object ThemeViewSurfaces {
     }
 
     fun isHostView(view: View, hostClassLoader: ClassLoader?): Boolean {
+        // Hchat 设置页/scrim 是用平台 FrameLayout/View 构建的，ClassLoader 本身无法区分，
+        // 因此优先按模块专用 tag 排除，避免把自己的黑色全屏层当成微信内容背景。
+        if ((view.tag as? String)?.startsWith("Hchat:") == true) return false
         val loader = view.javaClass.classLoader
         // 框架类没有 ClassLoader；只有模块自己注入的 View 才带着另一份 Loader。
         return loader == null || hostClassLoader == null || loader === hostClassLoader

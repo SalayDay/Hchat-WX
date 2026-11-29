@@ -1,6 +1,7 @@
 package h.Hchat.hooks.items.theme
 
 import android.app.Activity
+import android.content.SharedPreferences
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.fonts.Font
@@ -17,8 +18,10 @@ import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.preferences.HotConfig
 import h.Hchat.utils.KavaReflector
+import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -84,6 +87,22 @@ private class GlobalFontRuntime(
     private val logger: (String, Throwable?) -> Unit
 ) {
     private val prefs = context.configStore().getFeaturePrefs(GlobalFontFeature.ID)
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val activeDecors = Collections.synchronizedMap(WeakHashMap<Activity, WeakReference<View>>())
+    private val originalTextViewFonts = Collections.synchronizedMap(WeakHashMap<TextView, Typeface>())
+    private val originalPaintFonts = Collections.synchronizedMap(WeakHashMap<Paint, Typeface>())
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key !in setOf(GlobalFontFeature.KEY_ENABLED, GlobalFontFeature.KEY_FONT, GlobalFontFeature.KEY_WEIGHT)) {
+            return@OnSharedPreferenceChangeListener
+        }
+        val roots = synchronized(activeDecors) {
+            activeDecors.entries.mapNotNull { (activity, ref) -> ref.get()?.let { activity to it } }
+        }
+        roots.forEach { (activity, root) -> root.post {
+            if (activity.isFinishing || activity.isDestroyed) return@post
+            if (enabled()) refreshExisting(root) else restoreExisting()
+        } }
+    }
     private val cache = ConcurrentHashMap<Long, Typeface>()
 
     /** 由本功能生成的字体；刷新已有控件时跳过它们，避免反复包裹。 */
@@ -106,6 +125,8 @@ private class GlobalFontRuntime(
     ) {
         prefs.getBoolean(GlobalFontFeature.KEY_ENABLED, GlobalFontFeature.DEFAULT_ENABLED)
     }
+
+    init { prefs.registerOnSharedPreferenceChangeListener(settingsListener) }
 
     fun install(): Boolean {
         if (installed) return true
@@ -166,6 +187,11 @@ private class GlobalFontRuntime(
 
     fun destroy() {
         installed = false
+        prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
+        restoreExisting()
+        activeDecors.clear()
+        originalTextViewFonts.clear()
+        originalPaintFonts.clear()
         cache.clear()
         ours.clear()
         customTypeface = null
@@ -194,7 +220,8 @@ private class GlobalFontRuntime(
             return null
         }
         val key = GlobalFontPolicy.cacheKey(
-            baseMarker = custom?.let { 0 } ?: System.identityHashCode(original),
+            // 不同导入文件必须分开缓存，避免同字重的两个字体串形。
+            baseMarker = if (custom != null) currentFontPath().hashCode() else System.identityHashCode(original),
             weight = weight,
             style = style
         )
@@ -259,12 +286,21 @@ private class GlobalFontRuntime(
         }
     }
 
-    /** 页面恢复时刷新已有控件；只动当前字体不是本功能生成的 View。 */
+    /** 页面恢复时记住 decor；设置页同 Activity 改配置也可主动刷新，不必切 Activity。 */
+    fun refreshActivity(activity: Activity?) {
+        val owner = activity ?: return
+        val root = owner.window?.decorView ?: return
+        activeDecors[owner] = WeakReference(root)
+        if (enabled()) refreshExisting(root) else restoreExisting()
+    }
+
+    /** 刷新已有控件：沿用最初原生 Typeface，避免多次更换时把旧模块字体当作新基底。 */
     fun refreshExisting(root: View?) {
-        if (!enabled() || root == null) return
+        if (root == null) return
+        val isEnabled = enabled()
+        val custom = if (isEnabled) customTypeface() else null
         val weight = currentWeight()
-        val custom = customTypeface()
-        if (!GlobalFontPolicy.shouldReplace(custom != null, weight)) return
+        val canReplace = isEnabled && GlobalFontPolicy.shouldReplace(custom != null, weight)
         val visited = HashSet<View>()
         val stack = ArrayDeque<View>()
         stack.addLast(root)
@@ -277,17 +313,54 @@ private class GlobalFontRuntime(
             }
             if (view is TextView) {
                 val current = view.typeface
-                if (current != null && !ours.contains(current)) {
-                    val replacement = runCatching { resolve(current, current.style) }.getOrNull()
-                    if (replacement != null) {
-                        if (applyToTextView(view, replacement)) changed++
-                    }
+                val original = originalTextViewFonts[view] ?: current
+                if (original != null && (current == null || !ours.contains(current))) rememberOriginal(view, original)
+                val base = originalTextViewFonts[view] ?: original
+                val replacement = if (canReplace && base != null) {
+                    runCatching { resolve(base, current?.style ?: base.style) }.getOrNull()
+                } else null
+                if (replacement != null && current !== replacement) {
+                    if (applyToTextView(view, replacement)) changed++
+                } else if (!canReplace && base != null && current != base) {
+                    if (applyToTextView(view, base)) changed++
+                    originalTextViewFonts.remove(view)
                 }
             }
         }
-        if (changed > 0 && replacedOnce.compareAndSet(false, true)) {
+        if (!canReplace) restorePaints()
+        else if (changed > 0 && replacedOnce.compareAndSet(false, true)) {
             logger("全局字体：已应用到 $changed 个已有控件（首次）", null)
         }
+    }
+
+    private fun rememberOriginal(view: TextView, typeface: Typeface) {
+        synchronized(originalTextViewFonts) {
+            if (!originalTextViewFonts.containsKey(view)) originalTextViewFonts[view] = typeface
+        }
+    }
+
+    private fun rememberOriginal(paint: Paint, typeface: Typeface) {
+        synchronized(originalPaintFonts) {
+            if (!originalPaintFonts.containsKey(paint)) originalPaintFonts[paint] = typeface
+        }
+    }
+
+    /** 关闭或清空字体配置后还原本功能接触过的 TextView / Paint。 */
+    private fun restoreExisting() {
+        val views = synchronized(originalTextViewFonts) { originalTextViewFonts.entries.map { it.key to it.value } }
+        views.forEach { (view, typeface) ->
+            runCatching { applyToTextView(view, typeface) }
+        }
+        originalTextViewFonts.clear()
+        restorePaints()
+    }
+
+    private fun restorePaints() {
+        val paints = synchronized(originalPaintFonts) { originalPaintFonts.entries.map { it.key to it.value } }
+        paints.forEach { (paint, typeface) ->
+            runCatching { paint.typeface = typeface }
+        }
+        originalPaintFonts.clear()
     }
 
     private fun applyToTextView(view: TextView, typeface: Typeface): Boolean {
@@ -311,6 +384,8 @@ private class GlobalFontRuntime(
             if (!runtime.enabled() || runtime.isApplying()) return chain.proceed()
             val original = chain.args.getOrNull(0) as? Typeface
             if (original != null && runtime.oursContains(original)) return chain.proceed()
+            val view = chain.thisObject as? TextView
+            if (view != null && original != null) runtime.rememberOriginal(view, original)
             val replacement = runCatching { runtime.resolve(original, Typeface.NORMAL) }.getOrNull()
                 ?: return chain.proceed()
             val args = chain.args.toTypedArray()
@@ -329,6 +404,8 @@ private class GlobalFontRuntime(
             if (!runtime.enabled() || runtime.isApplying()) return chain.proceed()
             val original = chain.args.getOrNull(0) as? Typeface
             if (original != null && runtime.oursContains(original)) return chain.proceed()
+            val view = chain.thisObject as? TextView
+            if (view != null && original != null) runtime.rememberOriginal(view, original)
             val style = (chain.args.getOrNull(1) as? Number)?.toInt() ?: Typeface.NORMAL
             val replacement = runCatching { runtime.resolve(original, style) }.getOrNull()
                 ?: return chain.proceed()
@@ -349,6 +426,8 @@ private class GlobalFontRuntime(
             if (!runtime.enabled() || runtime.isApplying()) return chain.proceed()
             val original = chain.args.getOrNull(0) as? Typeface
             if (original != null && runtime.oursContains(original)) return chain.proceed()
+            val paint = chain.thisObject as? Paint
+            if (paint != null && original != null) runtime.rememberOriginal(paint, original)
             val replacement = runCatching { runtime.resolve(original, Typeface.NORMAL) }.getOrNull()
                 ?: return chain.proceed()
             val args = chain.args.toTypedArray()
@@ -366,8 +445,7 @@ private class GlobalFontRuntime(
         override fun intercept(chain: XposedInterface.Chain): Any? {
             val result = chain.proceed()
             runCatching {
-                val activity = chain.thisObject as? Activity
-                runtime.refreshExisting(activity?.window?.decorView)
+                runtime.refreshActivity(chain.thisObject as? Activity)
             }.onFailure { runtime.logRefreshFailure(it) }
             return result
         }

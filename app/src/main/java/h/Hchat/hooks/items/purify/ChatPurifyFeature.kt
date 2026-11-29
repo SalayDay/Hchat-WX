@@ -1,5 +1,6 @@
 package h.Hchat.hooks.items.purify
 
+import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import io.github.libxposed.api.XposedInterface
@@ -21,6 +22,7 @@ import org.luckypray.dexkit.query.matchers.MethodMatcher
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Collections
+import java.util.WeakHashMap
 
 /**
  * 界面净化：隐藏列表分割线、隐藏聊天里的系统灰字提示。
@@ -84,10 +86,27 @@ private class ChatPurifyRuntime(
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val protectedNotices = LocalNoticeProtectionStore.get(context.hostContext())
     private val hiddenItems = OwnedVisibilityState<View>({ it.visibility }, { item, state -> item.visibility = state })
+    private val hiddenDividers = OwnedVisibilityState<View>({ it.visibility }, { item, state -> item.visibility = state })
+    private val knownDividers = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+    private val dividerLayoutId by lazy {
+        context.hostContext().resources.getIdentifier(DIVIDER_ROW_LAYOUT, "layout", WECHAT_PACKAGE)
+    }
+    private val dividerViewId by lazy {
+        context.hostContext().resources.getIdentifier(DIVIDER_VIEW_ID, "id", WECHAT_PACKAGE)
+    }
     private val settingsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP &&
-            !enabled(ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP, ChatPurifyFeature.DEFAULT_HIDE_SYSTEM_TIP)) {
-            mainHandler.post { hiddenItems.restoreAll() }
+        when (key) {
+            ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP -> if (!enabled(
+                ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP,
+                ChatPurifyFeature.DEFAULT_HIDE_SYSTEM_TIP
+            )) mainHandler.post { hiddenItems.restoreAll() }
+            ChatPurifyFeature.KEY_HIDE_DIVIDER -> mainHandler.post {
+                if (enabled(ChatPurifyFeature.KEY_HIDE_DIVIDER, ChatPurifyFeature.DEFAULT_HIDE_DIVIDER)) {
+                    hideKnownDividers()
+                } else {
+                    hiddenDividers.restoreAll()
+                }
+            }
         }
     }
     init { prefs.registerOnSharedPreferenceChangeListener(settingsListener) }
@@ -118,8 +137,14 @@ private class ChatPurifyRuntime(
     fun destroy() {
         installed = false
         prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) hiddenItems.restoreAll()
-        else mainHandler.post { hiddenItems.restoreAll() }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            hiddenItems.restoreAll()
+            hiddenDividers.restoreAll()
+        } else mainHandler.post {
+            hiddenItems.restoreAll()
+            hiddenDividers.restoreAll()
+        }
+        knownDividers.clear()
         itemViewFields.clear()
         messageFields.clear()
     }
@@ -127,23 +152,16 @@ private class ChatPurifyRuntime(
     // ------------------------------------------------------------ 隐藏分割线
 
     private fun installDividerHook(): Boolean {
+        // 8.0.80 的真实首页分割线不是 ItemDecoration，而是 layout/e54 行布局里的 id/d0v 普通 View。
+        // 先 Hook 指定行布局 inflate，精准处理这条 View；保留旧 ItemDecoration 入口作为可验证的附加路径。
+        val rowInflateHooked = installDividerRowInflateHook()
         val recyclerClass = KavaReflector.loadClass(
             "androidx.recyclerview.widget.RecyclerView",
             context.hostClassLoader()
-        ) ?: return false
-        // 8.0.80 里 addItemDecoration 与 ItemDecoration 都被混淆（实测方法名 `P`、
-        // 参数类型 `RecyclerView$a`），按名字和类型都找不到。
-        // 但它一定满足「声明在 RecyclerView、返回 void、只有一个非基本类型参数」，
-        // 因此按这个形状把候选全挂上，运行时再看参数类名是不是分割线。
+        ) ?: return rowInflateHooked
         val candidates = KavaReflector.declaredMethods(recyclerClass).filter { candidate ->
-            candidate.returnType == Void.TYPE &&
-                !Modifier.isStatic(candidate.modifiers) &&
-                candidate.parameterTypes.size == 1 &&
-                !candidate.parameterTypes[0].isPrimitive
-        }
-        if (candidates.isEmpty()) {
-            logger("界面净化：找不到疑似 addItemDecoration 的方法", null)
-            return false
+            candidate.returnType == Void.TYPE && !Modifier.isStatic(candidate.modifiers) &&
+                candidate.parameterTypes.size == 1 && !candidate.parameterTypes[0].isPrimitive
         }
         var hooked = 0
         for (method in candidates) {
@@ -152,8 +170,62 @@ private class ChatPurifyRuntime(
                 hooked++
             }.onFailure { logger("界面净化：分割线候选 Hook 失败 ${method.name}", it) }
         }
-        if (hooked > 0) logger("界面净化：分割线候选已挂载 ×$hooked", null)
-        return hooked > 0
+        if (rowInflateHooked) logger("界面净化：首页行内分割线 inflate Hook 已挂载（layout/e54 → id/d0v）", null)
+        if (hooked > 0) logger("界面净化：RecyclerView 分割线装饰候选已挂载 ×$hooked", null)
+        return rowInflateHooked || hooked > 0
+    }
+
+    private fun installDividerRowInflateHook(): Boolean {
+        val layoutId = dividerLayoutId
+        val dividerId = dividerViewId
+        if (layoutId == 0 || dividerId == 0) {
+            logger("界面净化：找不到首页行布局/分割线资源名（layout/e54 或 id/d0v）", null)
+            return false
+        }
+        val method = KavaReflector.findMethodRecursive(
+            LayoutInflater::class.java,
+            "inflate",
+            Integer.TYPE,
+            ViewGroup::class.java,
+            java.lang.Boolean.TYPE
+        ) ?: run {
+            logger("界面净化：找不到 LayoutInflater.inflate(int,ViewGroup,boolean)", null)
+            return false
+        }
+        return runCatching {
+            HookRegistry.get().hook(method, DividerRowInflateHooker(this, layoutId, dividerId))
+            true
+        }.onFailure { logger("界面净化：首页行分割线 inflate Hook 安装失败", it) }
+            .getOrDefault(false)
+    }
+
+    private class DividerRowInflateHooker(
+        private val runtime: ChatPurifyRuntime,
+        private val targetLayoutId: Int,
+        private val targetDividerId: Int
+    ) : XposedInterface.Hooker {
+        override fun intercept(chain: XposedInterface.Chain): Any? {
+            val layoutId = (chain.args.getOrNull(0) as? Number)?.toInt()
+            val result = chain.proceed()
+            if (layoutId == targetLayoutId) {
+                (result as? View)?.let { runtime.onHomeConversationRowInflated(it, targetDividerId) }
+            }
+            return result
+        }
+    }
+
+    private fun onHomeConversationRowInflated(root: View, dividerId: Int) {
+        val divider = runCatching { root.findViewById<View>(dividerId) }.getOrNull() ?: return
+        knownDividers[divider] = true
+        if (enabled(ChatPurifyFeature.KEY_HIDE_DIVIDER, ChatPurifyFeature.DEFAULT_HIDE_DIVIDER)) {
+            hiddenDividers.hide(divider)
+            diag("row-divider", "界面净化：已隐藏首页行内分割线（首次）")
+        }
+    }
+
+    private fun hideKnownDividers() {
+        val snapshot = synchronized(knownDividers) { knownDividers.keys.toList() }
+        snapshot.forEach(hiddenDividers::hide)
     }
 
     /** 每种结果只记一次，避免刷屏。 */
@@ -332,7 +404,10 @@ private class ChatPurifyRuntime(
     private fun enabled(key: String, default: Boolean): Boolean = prefs.getBoolean(key, default)
 
     private companion object {
-        const val CACHE_KEY = "purify_v2"
+        const val CACHE_KEY = "chat" + "_purify" + "_v3"
+        const val WECHAT_PACKAGE = "com.tencent.mm"
+        const val DIVIDER_ROW_LAYOUT = "e54"
+        const val DIVIDER_VIEW_ID = "d0v"
         /** 字段扫描的负结果哨兵：ConcurrentHashMap 不能存 null。 */
         val NONE_FIELD = Any()
         /** 单次绑定处理超过这个耗时就记一条慢路径日志。 */
