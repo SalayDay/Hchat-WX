@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
+import h.Hchat.BuildConfig;
 import h.Hchat.hooks.core.ModuleRuntime;
 import h.Hchat.preferences.HchatStorage;
 
@@ -146,6 +147,7 @@ public final class HLog {
                 CAPTURE_WORKER.execute(HLog::pollLoop);
             }
         }
+        boot(captureIdentity());
         CAPTURE_WORKER.execute(() -> {
             try {
                 mainProcess = isMainProcess(app);
@@ -425,6 +427,17 @@ public final class HLog {
             }
             return lines;
         }
+    }
+
+    /** 当前读取进程的版本身份；历史缓冲可能还包含其它进程、旧版本的行。 */
+    public static String captureIdentity() {
+        return "[Hchat:Log] 当前模块版本=" + BuildConfig.VERSION_NAME
+                + " versionCode=" + BuildConfig.VERSION_CODE + " API=102" + SOURCE;
+    }
+
+    /** 有界尾部摘录，供短日志复制；完整日志仍使用 captureText，不删除或改写原缓冲。 */
+    public static String captureRecentText(int maxLines, int maxChars) {
+        return LogCaptureExcerpt.format(captureSnapshot(), maxLines, maxChars);
     }
 
     /** 取整段日志文本，用于复制到剪贴板。 */

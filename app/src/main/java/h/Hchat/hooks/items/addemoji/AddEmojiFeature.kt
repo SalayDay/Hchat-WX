@@ -183,21 +183,62 @@ private class AddEmojiRuntime(
         if (!enabled()) return
         val item = args.firstNotNullOfOrNull { it as? MenuItem } ?: return
         if (item.itemId != AddEmojiFeature.MENU_ITEM_ID) return
-        val message = bindings.remove(item) ?: resolveNativeMessage(args) ?: return
+        diag("click", "已点击「保存为表情」")
+        // 绑定可能因菜单重建丢失；回退解析只对可用的 tag/参数生效，失败必须明确提示。
+        val bound = bindings.remove(item)
+        val message = bound ?: resolveNativeMessage(args)
+        if (message == null) {
+            diag("click-miss", "点击命中但取不到原消息（绑定=${bound != null}）")
+            toastOnMain("没找到对应的图片消息，请重新长按该图片再试")
+            return
+        }
+        if (bound == null) diag("click-fallback", "菜单绑定已失效，改用回退解析取消息")
         // 解析原图路径可能要把 VFS 内容落到缓存文件，属于 IO，不能留在主线程。
-        writer.addImageLazy(WeChatApis.currentActivity()?.currentActivity()) {
-            resolveChatImagePath(message)
+        writer.addImageCandidatesLazy(WeChatApis.currentActivity()?.currentActivity()) {
+            resolveChatImagePaths(message)
         }
     }
 
-    private fun resolveChatImagePath(message: Any): String {
-        val images = WeChatApis.media()?.images() ?: return ""
-        val direct = runCatching { images.resolveBestAvailablePath(message) }.getOrNull().orEmpty()
-        if (direct.isNotBlank()) return direct
-        // 退一步：消息里带的 imgPath 可能只是一个路径标识，按标识再解析一次。
+    private fun toastOnMain(message: String) {
+        runCatching {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                val activity = WeChatApis.currentActivity()?.currentActivity()
+                if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                    android.widget.Toast.makeText(activity, message, android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.onFailure { logger("保存表情提示失败", it) }
+    }
+
+    /**
+     * 收集所有可用的图片路径，交给 writer 逐个尝试解码。
+     *
+     * 同一张图可能同时存在“最佳路径”和消息里的路径标识，其中一个是缩略图、
+     * 未下载完的临时文件或加密文件；只取第一个会出现“图片格式无法识别”。
+     */
+    private fun resolveChatImagePaths(message: Any): List<String> {
+        val images = WeChatApis.media()?.images() ?: run {
+            diag("path-api", "图片 API 未就绪，无法解析原图路径")
+            return emptyList()
+        }
+        val paths = ArrayList<String>(2)
+        runCatching { images.resolveBestAvailablePath(message) }
+            .onFailure { logger("解析图片最佳路径失败", it) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?.let(paths::add)
         val token = readString(message, "getImgPath", "field_imgPath", "imgPath")
-        if (token.isBlank()) return ""
-        return runCatching { images.resolvePathToken(token) }.getOrNull().orEmpty()
+        if (token.isNotBlank()) {
+            runCatching { images.resolvePathToken(token) }
+                .onFailure { logger("按路径标识解析原图失败", it) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let(paths::add)
+        } else {
+            diag("path-token", "消息里没有图片路径标识，可能还没下载原图")
+        }
+        if (paths.isEmpty()) diag("path-empty", "没有解析到任何可读取的图片路径")
+        return paths
     }
 
     /**

@@ -313,6 +313,8 @@ UI 绑定热路径可用 `WeChatApis.account().cachedSelfWxId()` 只读已解析
 
 6.7.7.39 另在公共 API 预热与有限补装阶段调用 `installLuckyMoneyNoticeProtection(context)`：动态验证普通、Union 开包回调到原生领取提示 helper，再到原生 storage insert 的调用链，缓存唯一 helper 描述符。这个入口只包住微信自己的提示插入，以完整 `SystemMsgContext` 与 `sessionUserName` 匹配存储行并登记真实本地 ID；不额外生成提示，不改变卡片 XML。登记失败必须放行宿主，原生异常继续传播；原有模块自建提示仍保留失败关闭语义。它不属于脚本 API。证据及覆盖边界见 [6.7.7.39 红包领取灰字修复](RED_PACKET_NOTICE_FIX_6_7_7_39.md)。
 
+6.7.7.40 的定位诊断只增加 `<init>` / `<clinit>` 反射前过滤、明确挂载结果和每原因一次的准备失败摘要；不改变已核实的正常/Union 调用链或原生提示成功条件。模块调试支持完整缓冲复制及有界最新摘录，见 [日志诊断记录](LOG_DIAGNOSTICS_6_7_7_40.md)。
+
 `WeChatApis.message().changes()`
 
 监听 `message` 表新增、更新、删除。来源是 `runtime().databaseChanges()`，不额外猜微信混淆类。需要监听消息分表的功能应在自己的业务范围内订阅底层变更，不能扩大该共享 API 的事件语义。

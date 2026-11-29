@@ -82,13 +82,18 @@ internal object LuckyMoneySystemNoticeFacts {
         return Selection(if (problems.isEmpty()) selected.toList() else emptyList(), problems)
     }
 
-    /** getInvokes 可含构造器；逐项解析，保留原始异常并继续后续条目。 */
+    /** DEX 构造器/类初始化器不是 java.lang.reflect.Method，不能送进 getMethodInstance。 */
+    fun isOrdinaryInvoke(methodName: String): Boolean = methodName != "<init>" && methodName != "<clinit>"
+
+    /** 先排除非 Method 项；普通方法的真实解析异常仍保留并隔离到当前项。 */
     fun <T, R : Any> resolveInvokes(
         entries: Iterable<T>,
+        methodName: (T) -> String,
         resolve: (T) -> R,
         onError: (T, Throwable) -> Unit
     ): List<R> = entries.mapNotNull { entry ->
         try {
+            if (!isOrdinaryInvoke(methodName(entry))) return@mapNotNull null
             resolve(entry)
         } catch (error: Throwable) {
             onError(entry, error)

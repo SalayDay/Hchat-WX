@@ -135,6 +135,37 @@ class EmojiCollectionChecksTest {
             is EmojiCollectionChecks.Plan.Reject)
     }
 
+    @Test fun existingEncryptedRecordWithOnlyMetadataProblemsIsRepairableWithoutTouchingFile() {
+        val encrypted = rawFile.copy(md5 = null, encrypted = true)
+        // 微信自己留下的正常加密收藏：身份一致，但状态/临时标记/排序仍需修复。
+        val stale = complete.copy(state = 3, temp = 1, order = 0, reserved4 = 1)
+        assertEquals(EmojiCollectionChecks.Plan.Save(writeMissingFile = false),
+            EmojiCollectionChecks.plan(stale, expected, encrypted))
+        assertTrue(EmojiCollectionChecks.identityMatches(stale, expected))
+        assertNull(EmojiCollectionChecks.verificationError(
+            stale.copy(state = 0, temp = 0, order = 27), expected, encrypted,
+            allowExistingEncrypted = true
+        ))
+    }
+
+    @Test fun encryptedFileIsNeverTreatedAsRepairableWhenIdentityDiffers() {
+        val encrypted = rawFile.copy(md5 = null, encrypted = true)
+        val stale = complete.copy(state = 3, temp = 1, reserved4 = 1)
+        val wrongType = stale.copy(type = 2)
+        val wrongSize = stale.copy(size = 10)
+        val wrongHeight = stale.copy(height = 1)
+        for (row in listOf(wrongType, wrongSize, wrongHeight)) {
+            assertFalse(EmojiCollectionChecks.identityMatches(row, expected))
+            assertTrue(EmojiCollectionChecks.plan(row, expected, encrypted)
+                is EmojiCollectionChecks.Plan.Reject)
+        }
+        assertTrue(EmojiCollectionChecks.plan(stale, expected, encrypted.copy(length = 1))
+            is EmojiCollectionChecks.Plan.Reject)
+        // 非自定义分类的加密记录不能被改造成自定义表情。
+        assertTrue(EmojiCollectionChecks.plan(stale.copy(catalog = 18), expected, encrypted)
+            is EmojiCollectionChecks.Plan.Reject)
+    }
+
     @Test fun preexistingWrongLengthOrDirectoryIsNeverOverwritten() {
         assertTrue(EmojiCollectionChecks.plan(complete, expected, rawFile.copy(length = 12))
             is EmojiCollectionChecks.Plan.Reject)
@@ -157,6 +188,41 @@ class EmojiCollectionChecksTest {
         assertEquals(complete, actual)
         assertEquals(EmojiCollectionChecks.Plan.AlreadyPresent,
             EmojiCollectionChecks.plan(actual, expected, rawFile))
+    }
+
+    @Test fun panelCacheInvalidationNeedsBothAnchorsOnOneInstanceBooleanMethod() {
+        val valid = EmojiCollectionChecks.CacheInvalidationMethod(
+            owner = "tr.u",
+            returnType = "void",
+            parameterTypes = listOf("boolean"),
+            isStatic = false,
+            isAbstract = false,
+            ownerIsInterface = false,
+            strings = EmojiCollectionChecks.CACHE_INVALIDATION_STRINGS
+        )
+        // 8.0.80/76 该缓存类是混淆短名 tr.u，不能按 com.tencent.mm. 前缀排除。
+        assertTrue(EmojiCollectionChecks.isCacheInvalidationMethod(valid))
+        val invalid = listOf(
+            valid.copy(owner = "java.util.HashMap"),
+            valid.copy(owner = "android.os.Bundle"),
+            valid.copy(owner = ""),
+            valid.copy(returnType = "boolean"),
+            valid.copy(parameterTypes = listOf("int")),
+            valid.copy(parameterTypes = emptyList()),
+            valid.copy(isStatic = true),
+            valid.copy(isAbstract = true),
+            valid.copy(ownerIsInterface = true),
+            // 只命中广播 tag 或只命中 action 都不算；必须同属该方法。
+            valid.copy(strings = setOf("com.tencent.mm.Emoji_Update")),
+            valid.copy(strings = setOf("update_all_custom_emoji"))
+        )
+        for (candidate in invalid) {
+            assertFalse(candidate.toString(), EmojiCollectionChecks.isCacheInvalidationMethod(candidate))
+        }
+        // 额外字符串不影响判定：只要求包含两个锚点。
+        assertTrue(EmojiCollectionChecks.isCacheInvalidationMethod(
+            valid.copy(strings = EmojiCollectionChecks.CACHE_INVALIDATION_STRINGS + "extra")
+        ))
     }
 
     private fun path(

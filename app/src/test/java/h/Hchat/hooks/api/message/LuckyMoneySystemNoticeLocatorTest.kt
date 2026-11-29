@@ -253,16 +253,51 @@ class LuckyMoneySystemNoticeLocatorTest {
         ))
     }
 
-    @Test fun aConstructorResolutionExceptionPreservesItsCauseAndDoesNotStopLaterInvokes() {
-        val constructorFailure = IllegalArgumentException("<init> is not a Method")
+    @Test fun constructorsAreSkippedBeforeReflectionAndDoNotProduceFakeErrors() {
+        val attempted = mutableListOf<String>()
+        val errors = mutableListOf<Throwable>()
+        val resolved = LuckyMoneySystemNoticeFacts.resolveInvokes(
+            listOf("before", "<init>", "<clinit>", "helper"),
+            methodName = { it },
+            resolve = { name ->
+                attempted += name
+                check(name != "<init>" && name != "<clinit>")
+                name
+            },
+            onError = { _, error -> errors += error }
+        )
+        assertEquals(listOf("before", "helper"), attempted)
+        assertEquals(listOf("before", "helper"), resolved)
+        assertTrue(errors.isEmpty())
+    }
+
+    @Test fun anOrdinaryMethodResolutionExceptionPreservesItsCauseAndDoesNotStopLaterInvokes() {
+        val failure = IllegalStateException("host class unavailable")
         val errors = mutableListOf<Pair<String, Throwable>>()
-        val resolved = LuckyMoneySystemNoticeFacts.resolveInvokes(listOf("before", "<init>", "helper"),
-            resolve = { entry -> if (entry == "<init>") throw constructorFailure else entry },
+        val resolved = LuckyMoneySystemNoticeFacts.resolveInvokes(listOf("before", "unloadable", "helper"),
+            methodName = { it },
+            resolve = { entry -> if (entry == "unloadable") throw failure else entry },
             onError = { entry, error -> errors += entry to error })
 
         assertEquals(listOf("before", "helper"), resolved)
-        assertEquals("<init>", errors.single().first)
-        assertSame(constructorFailure, errors.single().second)
+        assertEquals("unloadable", errors.single().first)
+        assertSame(failure, errors.single().second)
+    }
+
+    @Test fun prefilterExcludesOnlyExactDexInitializerNames() {
+        assertFalse(LuckyMoneySystemNoticeFacts.isOrdinaryInvoke("<init>"))
+        assertFalse(LuckyMoneySystemNoticeFacts.isOrdinaryInvoke("<clinit>"))
+        assertTrue(LuckyMoneySystemNoticeFacts.isOrdinaryInvoke("q"))
+        assertTrue(LuckyMoneySystemNoticeFacts.isOrdinaryInvoke("init"))
+        assertTrue(LuckyMoneySystemNoticeFacts.isOrdinaryInvoke("onGYNetEnd"))
+    }
+
+    @Test fun allInitializerEntriesDoNotInvokeReflectionOrEmitErrors() {
+        val resolved = LuckyMoneySystemNoticeFacts.resolveInvokes(listOf("<init>", "<clinit>"),
+            methodName = { it },
+            resolve = { _: String -> error("initializers must never reach reflection") },
+            onError = { _, _ -> error("initializer skipping is not a resolution failure") })
+        assertTrue(resolved.isEmpty())
     }
 
     private fun helper(owner: String, name: String, storage: String): Helper<String> {

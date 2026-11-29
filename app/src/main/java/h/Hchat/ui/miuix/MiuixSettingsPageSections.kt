@@ -12886,6 +12886,10 @@ internal fun CrashReportMiuixPage(
     val listState = rememberLazyListState()
     val scrollBehavior = MiuixScrollBehavior()
     val logScroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    var exportingLog by remember { mutableStateOf(false) }
+    var exportedLogUri by remember { mutableStateOf<Uri?>(null) }
+    var exportedLogName by remember { mutableStateOf("") }
 
     fun reloadLogs() {
         runCatching { HLog.captureSnapshot() }.getOrDefault(emptyList()).let { lines ->
@@ -12901,8 +12905,12 @@ internal fun CrashReportMiuixPage(
         runCatching { logScroll.scrollTo(logScroll.maxValue) }
     }
 
-    fun copyLogs() {
-        val text = runCatching { HLog.captureText() }.getOrDefault("")
+    fun copyLogs(recent: Boolean = false) {
+        val identity = HLog.captureIdentity()
+        val text = runCatching {
+            if (recent) HLog.captureRecentText(30, (5000 - identity.length - 1).coerceAtLeast(1))
+            else HLog.captureText()
+        }.onFailure { HLog.e("[Hchat:Log] 准备复制日志失败", it) }.getOrDefault("")
         if (text.isBlank()) {
             Toast.makeText(context, "暂无日志，先在微信里操作一下再回来", Toast.LENGTH_SHORT).show()
             return
@@ -12913,12 +12921,78 @@ internal fun CrashReportMiuixPage(
             Toast.makeText(context, "剪贴板不可用", Toast.LENGTH_SHORT).show()
             return
         }
-        clipboard.setPrimaryClip(ClipData.newPlainText("Hchat 日志", text))
-        Toast.makeText(context, "已复制 " + text.length + " 字符", Toast.LENGTH_SHORT).show()
+        val output = identity + "\n" + text
+        runCatching {
+            clipboard.setPrimaryClip(ClipData.newPlainText(if (recent) "Hchat 最近日志" else "Hchat 日志", output))
+            Toast.makeText(context, "已复制 " + output.length + " 字符" + if (recent) "（最新摘录）" else "（完整缓冲）",
+                Toast.LENGTH_SHORT).show()
+        }.onFailure {
+            HLog.e("[Hchat:Log] 写入日志剪贴板失败", it)
+            Toast.makeText(context, "复制失败，可尝试复制最近日志", Toast.LENGTH_SHORT).show()
+        }
     }
 
-    // 这个页面就是调试入口：进来先把运行日志捕获打开（开关会同步显示为开，
-    // 用户可随时关掉），之后每秒按 revision 增量刷新。
+    fun exportLogs() {
+        if (exportingLog) return
+        val activity = debugPageActivity(context)
+        if (activity == null) {
+            Toast.makeText(context, "当前没有可用的界面，无法导出", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val appContext = activity.applicationContext
+        val fileName = "Hchat_runtime_log_" +
+            SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".txt"
+        exportingLog = true
+        val started = ScriptPluginDocumentBridge.launchExport(activity, fileName, "text/plain") { uri ->
+            scope.launch {
+                val written = withContext(Dispatchers.IO) {
+                    runCatching { writeRuntimeLogFile(appContext, uri) }
+                }
+                exportingLog = false
+                written.fold(
+                    onSuccess = { size ->
+                        exportedLogUri = uri
+                        exportedLogName = fileName
+                        Toast.makeText(context, "已导出完整日志（" + size + " 字节）", Toast.LENGTH_LONG).show()
+                    },
+                    onFailure = { error ->
+                        HLog.e("[Hchat:Log] 导出运行日志失败", error)
+                        Toast.makeText(
+                            context,
+                            "导出失败：" + (error.message ?: error.javaClass.simpleName),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                )
+            }
+        }
+        // 用户取消或系统不支持时不会回调，必须立即解除忙碌状态；
+        // 选择器长时间未返回时也自愈，避免下拉一次就把导出入口永久卡住。
+        if (!started) exportingLog = false else scope.launch {
+            delay(120_000L)
+            exportingLog = false
+        }
+    }
+
+    fun shareExportedLog() {
+        val activity = debugPageActivity(context) ?: return
+        val uri = exportedLogUri ?: return
+        runCatching {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, exportedLogName)
+                clipData = ClipData.newRawUri(exportedLogName, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(send, "分享 Hchat 日志"))
+        }.onFailure {
+            HLog.e("[Hchat:Log] 分享导出日志失败", it)
+            Toast.makeText(context, "分享失败，可到文件管理器打开该文件", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+
     LaunchedEffect(Unit) {
         if (!HLog.isCaptureEnabled()) {
             logPrefs.edit().putBoolean(HLog.KEY_CAPTURE_ENABLED, true).apply()
@@ -12938,8 +13012,8 @@ internal fun CrashReportMiuixPage(
     }
 
     PageScaffold(
-        title = provider.title(),
-        largeTitle = provider.title(),
+        title = "调试",
+        largeTitle = "调试",
         scrollBehavior = scrollBehavior,
         bottomBar = { BottomActionBar("返回", onBack) }
     ) { padding ->
@@ -12951,7 +13025,7 @@ internal fun CrashReportMiuixPage(
                 bottom = padding.calculateBottomPadding() + 84.dp
             )
         ) {
-            item { SmallTitle(text = "调试") }
+            item { SmallTitle(text = "异常与日志") }
             item {
                 SettingsCard {
                     SwitchRow(
@@ -12992,8 +13066,26 @@ internal fun CrashReportMiuixPage(
                     InsetDivider()
                     ActionRow(
                         "复制日志",
-                        "把当前捕获的日志全文放进剪贴板，不需要重启微信"
+                        "完整缓冲和当前模块版本，保留原有全文复制"
                     ) { copyLogs() }
+                    InsetDivider()
+                    ActionRow(
+                        "复制最近日志",
+                        "只取最新最多 30 条、总计不超过 5000 字符，明确标记摘录"
+                    ) { copyLogs(recent = true) }
+                    InsetDivider()
+                    ActionRow(
+                        "导出日志文件",
+                        if (exportingLog) "正在等待系统选择保存位置…"
+                        else "把完整运行日志以 UTF-8 文本保存到系统文件管理器"
+                    ) { exportLogs() }
+                    if (exportedLogUri != null) {
+                        InsetDivider()
+                        ActionRow(
+                            "分享已导出的日志",
+                            "已导出 " + exportedLogName + "，可发送给开发者"
+                        ) { shareExportedLog() }
+                    }
                     InsetDivider()
                     ActionRow(
                         "刷新",
@@ -13048,7 +13140,10 @@ internal fun CrashReportMiuixPage(
                     Text(
                         text = "两个开关互相独立：「捕获异常日志」管崩溃弹窗与落盘，「捕获运行日志」管这里" +
                             "的实时日志。进入本页会自动打开运行日志捕获并每秒刷新，可随时关掉；" +
-                            "「复制日志」复制的就是完整日志全文，可直接粘贴给开发者。",
+                            "「导出日志文件」把完整缓冲写成 UTF-8 文本，经系统文件管理器选择保存位置，" +
+                            "导出后可直接分享该文件，不需要存储权限。" +
+                            "「复制日志」保留完整缓冲；内容过长或发送被截断时，使用「复制最近日志」。" +
+                            "复制与导出内容均附当前模块版本，摘录不代表完整历史，也不会清空日志。",
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
@@ -13060,6 +13155,47 @@ internal fun CrashReportMiuixPage(
 }
 
 private const val LOG_TAIL_LINES = 400
+
+/** 从 Compose 的 Context 链里取当前 Activity；取不到时不退回到全局活动。 */
+private fun debugPageActivity(context: Context): Activity? {
+    var current: Context? = context
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return current as? Activity
+}
+
+/**
+ * 把当前完整运行日志写成 UTF-8 文本，返回写入字节数。
+ *
+ * 只写用户经系统选择器确认的 URI，不请求外部存储权限；日志内容以
+ * [HLog.captureText] 在导出时的快照为准，不影响内存缓冲和后续采集。
+ */
+private fun writeRuntimeLogFile(context: Context, uri: Uri): Int {
+    HLog.flushCapture()
+    val identity = HLog.captureIdentity()
+    val text = HLog.captureText()
+    if (text.isBlank()) throw IllegalStateException("当前没有可导出的日志")
+    val exportError = HLog.captureError()
+    val header = buildString {
+        append(identity).append('\n')
+        append("[日志导出] 导出时间=")
+            .append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
+            .append(" 记录数=").append(HLog.captureSize()).append('\n')
+        if (exportError.isNotBlank()) append("[日志存储状态] ").append(exportError).append('\n')
+        append('\n')
+    }
+    val payload = (header + text).toByteArray(Charsets.UTF_8)
+    val output = context.contentResolver.openOutputStream(uri, "wt")
+        ?: throw IllegalStateException("无法打开导出文件")
+    output.use { stream ->
+        stream.write(payload)
+        stream.flush()
+    }
+    if (payload.isEmpty()) throw IllegalStateException("导出内容为空")
+    return payload.size
+}
 
 @Composable
 internal fun ProtobufPacketMiuixPage(

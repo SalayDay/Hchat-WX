@@ -58,3 +58,5 @@ helper 内构造原生消息，设置 isSend=0、status=3、talker、content、�
 - APK SHA-256：`390286C5C517B9A2E956C4F186B19E0C20BC1CCCA295FED0824BDEA7A41DDBC9`。
 - 签名证书 SHA-256：`4fad3e676491c50817373a2097340e71f59d309e36e9e816d046148632a00ba0`；与 6.7.7.38 一致，已通过 apksigner 核验。
 - 构建日志：`build/packet-tip-6.7.7.39.log`；APK/回归机器校验结果：`build/packet-tip-6.7.7.39-verification.json`。
+
+后续：6.7.7.40 根据重复粘贴的定位日志改为在反射前过滤构造器、补挂载结果与短日志复制，不改变本页的原生业务判据。不能把跳过构造器误报说成红包领取已通过真机验证。见 [6.7.7.40 日志诊断记录](LOG_DIAGNOSTICS_6_7_7_40.md)。

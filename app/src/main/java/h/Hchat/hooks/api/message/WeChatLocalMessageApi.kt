@@ -31,6 +31,7 @@ class WeChatLocalMessageApi @JvmOverloads constructor(
     @Volatile private var insertCaptureInstalled = false
     @Volatile private var luckyMoneyNoticeHooksInstalled = false
     private val luckyMoneyNoticeMethods = HashSet<Method>()
+    private val noticeDiagnostics = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var createTimeHookInstalled = false
 
@@ -94,12 +95,18 @@ class WeChatLocalMessageApi @JvmOverloads constructor(
         if (luckyMoneyNoticeHooksInstalled) return true
         var installed = false
         DexInstallScheduler.runDexKitTask {
-            if (!installInsertCaptureHook()) return@runDexKitTask
+            if (!installInsertCaptureHook()) {
+                noticeDiagnosticOnce("install-storage", "暂未挂载：真实存储插入入口未就绪，等待有限补装")
+                return@runDexKitTask
+            }
             val storageInsert = dexFinder?.localSystemMessageStorageInsertMethod ?: return@runDexKitTask
             val methods = LuckyMoneySystemNoticeLocator.locate(context, storageInsert) { message, error ->
                 if (error == null) HLog.e("$TAG $message") else HLog.e("$TAG $message", error)
             }
-            if (methods.isEmpty()) return@runDexKitTask
+            if (methods.isEmpty()) {
+                noticeDiagnosticOnce("install-chain", "暂未挂载：普通/Union 提示调用链尚未完整验证，宿主领取流程不变")
+                return@runDexKitTask
+            }
             synchronized(this) {
                 for (method in methods) {
                     if (method in luckyMoneyNoticeMethods) continue
@@ -109,8 +116,20 @@ class WeChatLocalMessageApi @JvmOverloads constructor(
                 luckyMoneyNoticeHooksInstalled = methods.all { it in luckyMoneyNoticeMethods }
                 installed = luckyMoneyNoticeHooksInstalled
             }
+            if (installed) {
+                HLog.boot("$TAG 红包领取提示保护已挂载：helper=${methods.size}，普通/Union 两路已验证 " +
+                    methods.joinToString { "${it.declaringClass.name}#${it.name}" })
+            }
         }
         return installed
+    }
+
+    private fun noticeDiagnosticOnce(stage: String, message: String, error: Throwable? = null) {
+        if (!noticeDiagnostics.add(stage)) return
+        val text = "$TAG 红包提示保护 stage=$stage：$message"
+        // 首次失败若发生在采集开启前也要留短摘要；真实异常仍走 HLog.e，不能只吞掉。
+        if (!HLog.isCaptureEnabled()) HLog.boot(text)
+        if (error == null) HLog.e(text) else HLog.e(text, error)
     }
 
     private class LuckyMoneyNoticeHooker(private val owner: WeChatLocalMessageApi) : XposedInterface.Hooker {
@@ -127,7 +146,8 @@ class WeChatLocalMessageApi @JvmOverloads constructor(
                     request.warning?.let { HLog.e("$TAG $it") }
                     val localId = request.result
                     if (localId != null && localId > 0L && request.error == null) {
-                        HLog.event("$TAG 原生红包领取提示已登记: msgId=$localId")
+                        val persistence = if (request.warning == null) "已持久化" else "仅本进程生效，持久化失败"
+                        HLog.event("$TAG 原生红包领取提示已登记: msgId=$localId $persistence")
                     } else if (request.error == null) {
                         HLog.e("$TAG 原生红包提示未捕获有效插入 ID: result=$localId target=${chain.executable}")
                     }
@@ -138,10 +158,20 @@ class WeChatLocalMessageApi @JvmOverloads constructor(
     }
 
     private fun nativeNoticeRequest(talker: String, content: String): SystemMessageInsertScope.Request? {
-        if (talker.isBlank() || content.isBlank() || !insertCaptureInstalled || noticeProtection == null) return null
+        if (talker.isBlank() || content.isBlank()) {
+            noticeDiagnosticOnce("native-args", "原生提示内容或会话为空，仅执行微信原生入口")
+            return null
+        }
+        if (!insertCaptureInstalled || noticeProtection == null) {
+            noticeDiagnosticOnce("native-registry", "来源登记或存储捕获尚未就绪，仅执行微信原生入口")
+            return null
+        }
         return try {
             val account = WeChatApis.account()?.selfWxId().orEmpty()
-            if (account.isBlank()) return null
+            if (account.isBlank()) {
+                noticeDiagnosticOnce("native-account", "账号未就绪，仅执行微信原生入口，未登记来源")
+                return null
+            }
             SystemMessageInsertScope.Request(
                 talker, null, true, account,
                 expectedContent = content,
@@ -149,7 +179,7 @@ class WeChatLocalMessageApi @JvmOverloads constructor(
             )
         } catch (error: Throwable) {
             // 登记不可用不能阻止宿主收红包；原生 helper 仍由调用者正常 proceed。
-            HLog.e("$TAG 原生红包提示来源作用域准备失败", error)
+            noticeDiagnosticOnce("native-prepare", "来源作用域准备失败，仅执行微信原生入口", error)
             null
         }
     }

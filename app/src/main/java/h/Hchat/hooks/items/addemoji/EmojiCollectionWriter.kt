@@ -45,6 +45,7 @@ internal class EmojiCollectionWriter(
     private val hostContext: Context = context.hostContext()
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var resolvedTargets: Targets? = null
+    private val panelCacheDiagnosed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     sealed interface Result {
         data class Added(val md5: String) : Result
@@ -60,6 +61,68 @@ internal class EmojiCollectionWriter(
         submit(activity, showToast, pathProvider)
     }
 
+    /**
+     * 按候选路径依次尝试读取可解码图片。
+     *
+     * 微信同一张图可能同时有“最佳路径”和消息里的路径标识，其中一个是缩略图、
+     * 未完成下载的临时文件或加密文件；只试第一个就会出现“图片格式无法识别”。
+     */
+    fun addImageCandidatesLazy(
+        activity: Activity?,
+        showToast: Boolean = true,
+        pathsProvider: () -> List<String>
+    ) {
+        submitCandidates(activity, showToast, pathsProvider)
+    }
+
+    private fun submitCandidates(activity: Activity?, showToast: Boolean, pathsProvider: () -> List<String>) {
+        saveExecutor.execute {
+            val result = try {
+                val paths = stage("获取图片") { pathsProvider() }
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                if (paths.isEmpty()) {
+                    Result.Failed("图片还没下载好，先打开看一下再长按")
+                } else {
+                    var firstFailure: SaveFailure? = null
+                    var loaded: Pair<String, PreparedPayload>? = null
+                    for (candidate in paths) {
+                        try {
+                            loaded = candidate to loadPayload(candidate)
+                            break
+                        } catch (error: SaveFailure) {
+                            if (firstFailure == null) firstFailure = error
+                            logger("表情候选图片不可用: ${readableCause(error.cause ?: error)}", error)
+                        } catch (error: Throwable) {
+                            val failure = SaveFailure("读取和预处理图片", error)
+                            if (firstFailure == null) firstFailure = failure
+                            logger("表情候选图片读取异常", error)
+                        }
+                    }
+                    val success = loaded
+                    if (success == null) {
+                        val cause = firstFailure?.cause
+                        val reason = cause?.message.orEmpty()
+                        // 微信原图可能仍是加密/未解密的临时文件；这种情况只能引导先预览一次。
+                        Result.Failed(
+                            if (reason.contains("格式无法识别") || reason.contains("VFS")) {
+                                "图片还没解密好，先点开这张图片看一下再长按保存"
+                            } else {
+                                "图片无法读取：" + reason.ifBlank { "没有可用的原图，请打开图片查看后再长按" }
+                            }
+                        )
+                    } else {
+                        addImageSync(success.first, success.second)
+                    }
+                }
+            } catch (error: Throwable) {
+                reportFailure(error)
+            }
+            if (showToast) toast(activity, result.toMessage())
+        }
+    }
+
     private fun submit(activity: Activity?, showToast: Boolean, pathProvider: () -> String?) {
         // 所有 writer 共用单队列：同 md5 的检查/补文件和 maxIndex+1 不得彼此竞争。
         saveExecutor.execute {
@@ -68,22 +131,26 @@ internal class EmojiCollectionWriter(
                 if (path.isNullOrBlank()) {
                     Result.Failed("图片还没下载好，先打开看一下再长按")
                 } else {
-                    addImageSync(path)
+                    addImageSync(path.trim())
                 }
             } catch (error: Throwable) {
-                val failure = error as? SaveFailure
-                val cause = failure?.cause ?: error
-                logger(
-                    "保存表情失败 stage=${failure?.stage ?: "submit"} " +
-                        "runtime=${resolvedTargets?.runtimeKey.orEmpty()} " +
-                        "targets=${resolvedTargets?.diagnostic().orEmpty()}: ${readableCause(cause)}",
-                    error
-                )
-                val prefix = if (failure?.stage == "刷新表情面板") "表情已保存，面板刷新" else failure?.stage ?: "保存表情"
-                Result.Failed("${prefix}失败：${readableCause(cause).substringBefore("; snapshot=")}")
+                reportFailure(error)
             }
             if (showToast) toast(activity, result.toMessage())
         }
+    }
+
+    private fun reportFailure(error: Throwable): Result.Failed {
+        val failure = error as? SaveFailure
+        val cause = failure?.cause ?: error
+        logger(
+            "保存表情失败 stage=${failure?.stage ?: "submit"} " +
+                "runtime=${resolvedTargets?.runtimeKey.orEmpty()} " +
+                "targets=${resolvedTargets?.diagnostic().orEmpty()}: ${readableCause(cause)}",
+            error
+        )
+        val prefix = if (failure?.stage == "刷新表情面板") "表情已保存，面板刷新" else failure?.stage ?: "保存表情"
+        return Result.Failed("${prefix}失败：${readableCause(cause).substringBefore("; snapshot=")}")
     }
 
     private fun Result.toMessage(): String = when (this) {
@@ -92,12 +159,14 @@ internal class EmojiCollectionWriter(
         is Result.Failed -> reason
     }
 
-    private fun addImageSync(imagePath: String): Result {
-        val payload = stage("读取和预处理图片") {
-            val source = File(imagePath)
-            check(source.isFile && source.length() > 0L) { "图片文件不存在" }
-            preparePayload(source.readBytes())
-        }
+    private fun loadPayload(imagePath: String): PreparedPayload = stage("读取和预处理图片") {
+        val source = File(imagePath)
+        check(source.isFile && source.length() > 0L) { "图片文件不存在" }
+        preparePayload(source.readBytes())
+    }
+
+    private fun addImageSync(imagePath: String, preloaded: PreparedPayload? = null): Result {
+        val payload = preloaded ?: loadPayload(imagePath)
         val md5 = stage("计算图片指纹") { md5Of(payload.bytes) }
         val expected = EmojiCollectionChecks.Expected(
             md5, if (isGif(payload.bytes)) TYPE_GIF else TYPE_STATIC,
@@ -125,6 +194,8 @@ internal class EmojiCollectionWriter(
         val target = stage("读取微信原生表情路径") { nativeFile(located, info, md5) }
         val originalFile = stage("检查已有表情文件") { inspectFile(target, snapshot(info)) }
         val plan = EmojiCollectionChecks.plan(before, expected, originalFile)
+        HLog.event("[Hchat:AddEmoji] stage=plan md5=$md5 bytes=${payload.bytes.size} " +
+            "plan=${plan.javaClass.simpleName} existing=$before file=$originalFile")
         val result = when (plan) {
             EmojiCollectionChecks.Plan.AlreadyPresent -> {
                 // 即使行和文件已齐，也补发 storage notice；单发切 tab 事件不会标脏面板缓存。
@@ -146,12 +217,20 @@ internal class EmojiCollectionWriter(
                     }
                 }
                 stage("写入最终表情记录并通知") { writeEmoji(located, storage, info) }
+                // 只修复元数据且原文件是微信加密格式时，回读同样不能解密校验明文指纹；
+                // 本次刚写入明文文件的场景仍要求完整 MD5 校验。
                 stage("回读校验最终表情") {
-                    verifyFresh(located, expected, target, order, allowExistingEncrypted = false)
+                    verifyFresh(located, expected, target, order,
+                        allowExistingEncrypted = !plan.writeMissingFile && originalFile.encrypted)
                 }
                 Result.Added(md5)
             }
         }
+        // 面板自定义列表来自内存缓存：只发 EmojiUpdatePanelEvent 仅切换标签页，
+        // 必须先让微信自己的表情缓存失效，下一次取数据才会重新查询 EmojiInfo。
+        stage("调整表情面板顺序") { moveToPanelFront(located, storage, info, md5) }
+        stage("失效表情面板缓存") { invalidatePanelCache(located) }
+        stage("校验面板数据源") { logPanelContainment(located, storage, md5) }
         // AlreadyExists 也刷新：面板可能尚未消费上次的通知；修复缺失文件必走 Save。
         stage("刷新表情面板") { notifyPanel() }
         HLog.event("[Hchat:AddEmoji] stage=verified result=${result.javaClass.simpleName} " +
@@ -274,6 +353,86 @@ internal class EmojiCollectionWriter(
         }
     }
 
+    /**
+     * 让微信自己的 EmojiStorageCache 失效（原生 setNeedUpdateAllCustomEmoji(true)）。
+     *
+     * 8.0.76/80 的自定义面板列表来自该缓存，条目仍由 `catalog=81` 的 DB 查询生成；
+     * 缓存不失效时，即使 DB 行和文件都已正确，面板也只会切标签而继续显示旧列表。
+     * 失效失败只影响本次刷新，不能把已经落库成功的表情报告成保存失败。
+     */
+    /**
+     * 把新表情移到自定义列表首位（等价原生 n4(0, [md5])）。
+     *
+     * 原生新增后会重排 reserved3，使新表情排在最前；顺序同时参与面板展示上限，
+     * 只按 maxIndex+1 追加会让新表情排在最后（实测 951 条时排在第 949 位，界面看不到）。
+     * 原生接口不可用时退回“把本行排序位写成 0”，同样能排到最前；两者失败都只记录，
+     * 不影响已经保存成功的结果。
+     */
+    private fun moveToPanelFront(targets: Targets, storage: Any, info: Any, md5: String) {
+        val reorder = targets.reorder
+        if (reorder != null) {
+            try {
+                val moved = KavaReflector.invokeOrThrow(reorder, storage, 0, arrayListOf(md5))
+                HLog.event("[Hchat:AddEmoji] stage=panel_reorder ok native=true result=$moved md5=$md5")
+                if (moved == true) return
+            } catch (error: Throwable) {
+                logger("表情移到面板首位失败，改用排序位兜底: ${error.javaClass.simpleName}: ${error.message}", error)
+            }
+        }
+        try {
+            setRequiredField(info, "field_reserved3", 0)
+            writeEmoji(targets, storage, info)
+            HLog.event("[Hchat:AddEmoji] stage=panel_reorder ok native=false order=0 md5=$md5")
+        } catch (error: Throwable) {
+            logger("表情排序位兜底失败: ${error.javaClass.simpleName}: ${error.message}", error)
+        }
+    }
+
+    /** 保存后直接查面板自定义列表，确认该 md5 是否真的出现在面板数据源里。 */
+    private fun logPanelContainment(targets: Targets, storage: Any, md5: String) {
+        val panelList = targets.panelList ?: return
+        try {
+            val list = KavaReflector.invokeOrThrow(panelList, storage,
+                EmojiCollectionChecks.CUSTOM_CATALOG, true) as? List<*> ?: return
+            var position = -1
+            var found: EmojiCollectionChecks.Snapshot? = null
+            for (index in list.indices) {
+                val item = list[index] ?: continue
+                val snapshot = snapshot(item)
+                if (snapshot.md5 != md5) continue
+                position = index
+                found = snapshot
+                break
+            }
+            HLog.event("[Hchat:AddEmoji] stage=panel_source total=${list.size} contains=${position >= 0} " +
+                "position=$position row=$found")
+        } catch (error: Throwable) {
+            logger("表情面板数据源自检失败: ${error.javaClass.simpleName}: ${error.message}", error)
+        }
+    }
+
+    private fun invalidatePanelCache(targets: Targets) {
+        val invalidate = targets.cacheInvalidate
+        val singleton = targets.cacheSingleton
+        if (invalidate == null || singleton == null) {
+            // 定位不到时不能让已经落库成功的结果变成失败；面板事件仍会发送。
+            if (panelCacheDiagnosed.compareAndSet(false, true)) {
+                logger("表情面板缓存失效入口不可用，本次仅发送面板刷新事件", null)
+            }
+            return
+        }
+        try {
+            val cache = KavaReflector.invokeOrThrow(singleton, null)
+                ?: error("表情缓存单例未就绪")
+            KavaReflector.invokeOrThrow(invalidate, cache, true)
+            if (panelCacheDiagnosed.compareAndSet(false, true)) {
+                HLog.event("[Hchat:AddEmoji] stage=panel_cache_invalidate ok target=${invalidate.toGenericString()}")
+            }
+        } catch (error: Throwable) {
+            logger("表情面板缓存失效失败: ${error.javaClass.simpleName}: ${error.message}", error)
+        }
+    }
+
     private fun notifyPanel() {
         val task = FutureTask<Unit> {
             check(Looper.myLooper() == Looper.getMainLooper()) { "表情面板事件必须在主线程发布" }
@@ -355,10 +514,15 @@ internal class EmojiCollectionWriter(
         val maxIndex: Method,
         val path: Method,
         val storageGetter: Method,
-        val managerSingleton: Method
+        val managerSingleton: Method,
+        val cacheInvalidate: Method?,
+        val cacheSingleton: Method?,
+        val panelList: Method?,
+        val reorder: Method?
     ) {
-        fun diagnostic(): String = listOf(update, create, path, storageGetter, managerSingleton)
-            .joinToString { it.toGenericString() }
+        fun diagnostic(): String =
+            listOfNotNull(update, create, path, storageGetter, managerSingleton, cacheInvalidate, panelList, reorder)
+                .joinToString { it.toGenericString() }
     }
 
     private fun targets(): Targets {
@@ -404,9 +568,127 @@ internal class EmojiCollectionWriter(
             valid = { it.declaringClass == storageGetter.declaringClass && Modifier.isStatic(it.modifiers) &&
                 it.parameterTypes.isEmpty() && it.returnType == storageGetter.declaringClass },
             find = { listOfNotNull(singletonMethod(storageGetter.declaringClass)) })
+        // 面板自定义列表来自独立的 EmojiStorageCache；必须显式失效，单发面板事件只切标签。
+        val cacheInvalidate = runCatching {
+            cachedMethod(prefs, runtimeKey, loader, CACHE_PANEL_INVALIDATE,
+                valid = { isCacheInvalidationShape(it) && singletonMethod(it.declaringClass) != null },
+                find = { findCacheInvalidationMethod() })
+        }.onFailure {
+            logger("表情面板缓存失效入口未定位，本次仅发送面板刷新事件: ${it.message}", it)
+        }.getOrNull()
+        val cacheSingleton = cacheInvalidate?.let { invalidate ->
+            runCatching {
+                cachedMethod(prefs, runtimeKey, loader, CACHE_PANEL_CACHE_SINGLETON,
+                    valid = { it.declaringClass == invalidate.declaringClass &&
+                        Modifier.isStatic(it.modifiers) && it.parameterTypes.isEmpty() &&
+                        it.returnType == invalidate.declaringClass },
+                    find = { listOfNotNull(singletonMethod(invalidate.declaringClass)) })
+            }.onFailure {
+                logger("表情缓存单例未定位: ${it.message}", it)
+            }.getOrNull()
+        }
         return Targets(runtimeKey, loader, infoClass, storageClass, create, update, maxIndex,
-            path, storageGetter, managerSingleton)
+            path, storageGetter, managerSingleton, cacheInvalidate, cacheSingleton,
+            optionalPanelList(prefs, runtimeKey, loader, storageClass),
+            optionalReorder(prefs, runtimeKey, loader, storageClass))
     }
+
+    /** 面板自定义列表的原始查询（catalog + includeState4），只用于保存后自检。 */
+    private fun optionalPanelList(
+        prefs: SharedPreferences,
+        runtimeKey: String,
+        loader: ClassLoader,
+        storageClass: Class<*>
+    ): Method? = runCatching {
+        cachedMethod(prefs, runtimeKey, loader, CACHE_PANEL_LIST,
+            valid = { it.declaringClass == storageClass && !Modifier.isStatic(it.modifiers) &&
+                it.parameterTypes.contentEquals(arrayOf(Integer.TYPE, java.lang.Boolean.TYPE)) &&
+                it.returnType == java.util.List::class.java },
+            find = {
+                context.dexKitBridge().findMethod(FindMethod().apply {
+                    matcher(MethodMatcher().apply { usingEqStrings(PANEL_LIST_ANCHOR) })
+                }).mapNotNull { data ->
+                    runCatching { data.getMethodInstance(loader) }.getOrNull()
+                }.filter { !Modifier.isAbstract(it.modifiers) && !it.declaringClass.isInterface }
+            })
+    }.onFailure {
+        logger("表情面板列表查询未定位，跳过面板自检: ${it.message}", it)
+    }.getOrNull()
+
+    /**
+     * 原生新增自定义表情后会把该 md5 移到首位；顺序参与面板展示上限。
+     *
+     * 优先复用微信自己的实现：定位“添加自定义表情界面”里调用的 `(int,List)boolean`，
+     * 那个就是 `n4(0, [md5])`；同签名的 `v4` 由同步/网络链路使用，不能混用。
+     */
+    private fun optionalReorder(
+        prefs: SharedPreferences,
+        runtimeKey: String,
+        loader: ClassLoader,
+        storageClass: Class<*>
+    ): Method? = runCatching {
+        cachedMethod(prefs, runtimeKey, loader, CACHE_REORDER,
+            valid = { it.declaringClass == storageClass && !Modifier.isStatic(it.modifiers) &&
+                it.parameterTypes.contentEquals(arrayOf(Integer.TYPE, java.util.List::class.java)) &&
+                it.returnType == java.lang.Boolean.TYPE },
+            find = { findAddCustomReorderMethod(loader, storageClass) })
+    }.onFailure {
+        logger("表情重排序接口未定位，将退回写排序位: ${it.message}", it)
+    }.getOrNull()
+
+    private fun findAddCustomReorderMethod(loader: ClassLoader, storageClass: Class<*>): List<Method> {
+        val found = linkedSetOf<Method>()
+        for (data in context.dexKitBridge().findMethod(FindMethod().apply {
+            matcher(MethodMatcher().apply { declaredClass(ADD_CUSTOM_UI) })
+        })) {
+            for (invoked in data.invokes) {
+                val method = runCatching { invoked.getMethodInstance(loader) }.getOrNull() ?: continue
+                if (method.declaringClass != storageClass) continue
+                if (Modifier.isStatic(method.modifiers) || Modifier.isAbstract(method.modifiers)) continue
+                if (!method.parameterTypes.contentEquals(
+                        arrayOf(Integer.TYPE, java.util.List::class.java)
+                    )
+                ) continue
+                if (method.returnType != java.lang.Boolean.TYPE) continue
+                found.add(method)
+            }
+        }
+        return found.toList()
+    }
+
+    private fun isCacheInvalidationShape(method: Method): Boolean =
+        EmojiCollectionChecks.isCacheInvalidationMethod(
+            EmojiCollectionChecks.CacheInvalidationMethod(
+                owner = method.declaringClass.name,
+                returnType = method.returnType.name,
+                parameterTypes = method.parameterTypes.map { it.name },
+                isStatic = Modifier.isStatic(method.modifiers),
+                isAbstract = Modifier.isAbstract(method.modifiers),
+                ownerIsInterface = method.declaringClass.isInterface,
+                strings = EmojiCollectionChecks.CACHE_INVALIDATION_STRINGS
+            )
+        )
+
+    /** 两个锚点必须同属一个方法；DexKit 的多字符串匹配再逐方法用 usingStrings 复核。 */
+    private fun findCacheInvalidationMethod(): List<Method> =
+        context.dexKitBridge().findMethod(FindMethod().apply {
+            matcher(MethodMatcher().apply {
+                usingEqStrings(CACHE_INVALIDATION_TAG, CACHE_INVALIDATION_ACTION)
+            })
+        }).mapNotNull { data ->
+            val method = runCatching { data.getMethodInstance(context.hostClassLoader()) }.getOrNull()
+                ?: return@mapNotNull null
+            val facts = EmojiCollectionChecks.CacheInvalidationMethod(
+                owner = method.declaringClass.name,
+                returnType = method.returnType.name,
+                parameterTypes = method.parameterTypes.map { it.name },
+                isStatic = Modifier.isStatic(method.modifiers),
+                isAbstract = Modifier.isAbstract(method.modifiers),
+                ownerIsInterface = method.declaringClass.isInterface,
+                strings = data.usingStrings.toSet()
+            )
+            method.takeIf { EmojiCollectionChecks.isCacheInvalidationMethod(facts) }
+        }
 
     private fun cachedMethod(
         prefs: SharedPreferences,
@@ -428,7 +710,6 @@ internal class EmojiCollectionWriter(
     private fun dexFind(anchor: String): List<Method> = dexMethods(
         MethodMatcher().apply { usingEqStrings(anchor) }
     )
-
     private fun dexFindByReturnType(returnType: String): List<Method> = dexMethods(
         MethodMatcher().apply { this.returnType(returnType); paramCount(0) }
     )
@@ -610,6 +891,17 @@ internal class EmojiCollectionWriter(
         const val CACHE_PATH = "emoji_native_path_v3"
         const val CACHE_STORAGE_GETTER = "emoji_storage_getter_v3"
         const val CACHE_MANAGER_SINGLETON = "emoji_manager_singleton_v3"
+        const val CACHE_PANEL_INVALIDATE = "emoji_panel_invalidate_v1"
+        const val CACHE_PANEL_CACHE_SINGLETON = "emoji_panel_cache_singleton_v1"
+        const val CACHE_PANEL_LIST = "emoji_panel_list_v1"
+        const val CACHE_REORDER = "emoji_reorder_v1"
+        // 面板自定义列表查询的唯一 SQL 前缀（catalog + 可选 state != 4 + reserved3 排序）。
+        const val PANEL_LIST_ANCHOR = "select * from EmojiInfo where catalog = "
+        // 原生“添加自定义表情”界面：只有它调用 n4(0,[md5])，同签名的 v4 属于同步链路。
+        const val ADD_CUSTOM_UI = "com.tencent.mm.plugin.emoji.ui.EmojiAddCustomDialogUI"
+        // 面板缓存失效方法的两个专属字符串，必须同属一个实例 (boolean)void 方法。
+        const val CACHE_INVALIDATION_TAG = "com.tencent.mm.Emoji_Update"
+        const val CACHE_INVALIDATION_ACTION = "update_all_custom_emoji"
         const val CREATE_ANCHOR = "create_emoji_info_notify"
         const val UPDATE_ANCHOR = "event_update_emoji"
         const val INSERT_ANCHOR = "insert: %s, %s"

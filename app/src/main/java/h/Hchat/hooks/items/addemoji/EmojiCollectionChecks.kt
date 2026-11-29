@@ -23,6 +23,38 @@ internal object EmojiCollectionChecks {
     data class PayloadField(val name: String, val type: String, val isStatic: Boolean = false)
     data class PayloadCandidate<T>(val id: T, val fields: List<PayloadField>)
 
+    /**
+     * 原生“表情面板缓存失效”入口的形状。
+     *
+     * 8.0.76/80 该方法同时持有 `com.tencent.mm.Emoji_Update` 与
+     * `update_all_custom_emoji` 两个字符串，实例 `(boolean)void`；调用 true 会置
+     * “全部自定义表情需重载”标记并广播，面板下次取数据才会重新查询 EmojiInfo。
+     * 只发 EmojiUpdatePanelEvent 只切标签页，不会重建列表。
+     *
+     * 该类已被混淆成 `tr.u` 这类短名，**不能**按 `com.tencent.mm.` 前缀过滤，
+     * 只能靠两个专属锚点 + 方法形状 + 自身静态单例来确认。
+     */
+    data class CacheInvalidationMethod(
+        val owner: String,
+        val returnType: String,
+        val parameterTypes: List<String>,
+        val isStatic: Boolean,
+        val isAbstract: Boolean,
+        val ownerIsInterface: Boolean,
+        val strings: Set<String>
+    )
+
+    val CACHE_INVALIDATION_STRINGS: Set<String> =
+        setOf("com.tencent.mm.Emoji_Update", "update_all_custom_emoji")
+
+    fun isCacheInvalidationMethod(method: CacheInvalidationMethod): Boolean =
+        method.owner.isNotBlank() &&
+            !method.owner.startsWith("java.") && !method.owner.startsWith("android.") &&
+            !method.isStatic && !method.isAbstract && !method.ownerIsInterface &&
+            method.returnType == "void" &&
+            method.parameterTypes == listOf("boolean") &&
+            method.strings.containsAll(CACHE_INVALIDATION_STRINGS)
+
     /** event.g.a 是 int；另一份 event.h.a 是 boolean，不能将其当作面板类型。 */
     fun <T> customPanelPayload(candidates: List<PayloadCandidate<T>>): T? =
         candidates.singleOrNull { candidate ->
@@ -88,9 +120,22 @@ internal object EmojiCollectionChecks {
             verificationError(existing, expected, file, allowExistingEncrypted = true) == null
         ) return Plan.AlreadyPresent
         if (!file.exists) return Plan.Save(writeMissingFile = true)
+        // 已有微信原生加密文件不能解密校验，但只要它已经属于自定义分类、
+        // 身份字段和长度一致，就可以只修复本地状态/排序等元数据，
+        // 绝不重写共享表情文件，也不把其它分类的记录改造成自定义表情。
+        if (file.encrypted && existing != null && existing.catalog == CUSTOM_CATALOG &&
+            identityMatches(existing, expected) &&
+            file.isFile && file.length == expected.size.toLong()
+        ) return Plan.Save(writeMissingFile = false)
         val problem = fileError(expected, file, allowExistingEncrypted = false)
         return if (problem == null) Plan.Save(writeMissingFile = false) else Plan.Reject(problem)
     }
+
+    /** 只比较能由模块决定的身份字段；状态、临时标记和排序位允许后续修复。 */
+    fun identityMatches(existing: Snapshot, expected: Expected): Boolean =
+        existing.md5 == expected.md5 && existing.type == expected.type &&
+            existing.size == expected.size && existing.width == expected.width &&
+            existing.height == expected.height
 
     /** 只有 fresh provider 快照与真实文件同时过关，调用方才可以报告 Added。 */
     fun verificationError(

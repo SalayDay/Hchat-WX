@@ -1310,7 +1310,14 @@ object MiuixSettingsPage {
                                     configVersion = configVersion.value,
                                     onOpenSearch = { openDetail(DetailPage.Search) },
                                     onOpenProvider = { openDetail(DetailPage.Feature(it)) },
-                                    onOpenGroup = { openDetail(DetailPage.FeatureGroup(it)) },
+                                    onOpenGroup = { group ->
+                                        val onlyDebug = group.providers.singleOrNull()
+                                            ?.takeIf { it.featureId() == CrashReportSettingsProvider.ID }
+                                        openDetail(
+                                            if (onlyDebug != null) DetailPage.Feature(onlyDebug, group)
+                                            else DetailPage.FeatureGroup(group)
+                                        )
+                                    },
                                     onOpenScriptPluginReadme = { readmeDialogPlugin.value = it },
                                     onOpenScriptPluginAgent = { openDetail(DetailPage.ScriptPluginAgent()) },
                                     onOpenScriptPluginMarket = { openDetail(DetailPage.ScriptPluginMarket()) },
@@ -2590,10 +2597,15 @@ internal object ScriptPluginDocumentBridge {
     private var importOwner: WeakReference<Activity>? = null
 
     @Synchronized
-    fun launchExport(activity: Activity, fileName: String, mimeType: String = "application/zip", onPicked: (Uri) -> Unit) {
+    fun launchExport(
+        activity: Activity,
+        fileName: String,
+        mimeType: String = "application/zip",
+        onPicked: (Uri) -> Unit
+    ): Boolean {
         if (exportCallback != null) {
             Toast.makeText(activity, "已有导出文件选择正在进行", Toast.LENGTH_SHORT).show()
-            return
+            return false
         }
         exportCallback = onPicked
         exportOwner = WeakReference(activity)
@@ -2603,14 +2615,17 @@ internal object ScriptPluginDocumentBridge {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = mimeType
             putExtra(Intent.EXTRA_TITLE, fileName)
-            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            // 同时要读权限：创建出来的文件随后可能被系统分享或再次读取。
+            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }.preferSystemDocumentsUi(activity)
-        try {
+        return try {
             activity.startActivityForResult(intent, SCRIPT_PLUGIN_EXPORT_REQUEST_CODE)
+            true
         } catch (_: Throwable) {
             exportCallback = null
             exportOwner = null
             Toast.makeText(activity, "当前系统不支持创建导出文件", Toast.LENGTH_SHORT).show()
+            false
         }
     }
 

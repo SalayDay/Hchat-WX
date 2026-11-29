@@ -141,6 +141,7 @@ object LuckyMoneySystemNoticeLocator {
 
         private fun invokedMethods(data: MethodData): List<Method> =
             LuckyMoneySystemNoticeFacts.resolveInvokes(data.invokes,
+                methodName = { it.methodName },
                 resolve = { it.getMethodInstance(loader) },
                 onError = { invoked, error ->
                     logger("红包系统提示调用项解析失败 stage=invoke caller=${data.descriptor} " +
