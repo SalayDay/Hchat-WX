@@ -309,6 +309,7 @@ private class ChatPriorityRuntime(
                     "补入 $inserted 条（首次）"
             )
         }
+        if (changed) logTopOrder(list, "重排后")
         return if (changed) ApplyResult(true, inserted) else null
     }
 
@@ -361,6 +362,18 @@ private class ChatPriorityRuntime(
         }
     }
 
+    /**
+     * 打印排完后的前几条，用来区分两种失败：
+     * - 这里已经是优先会话在前 → 排序没问题，是界面没用这份列表；
+     * - 这里顺序没变 → 排序/命中没生效（再看 usernameOf 是否为 null）。
+     */
+    private fun logTopOrder(list: List<Any?>, stage: String) {
+        runCatching {
+            val top = list.take(5).map { usernameOf(it) ?: "<null>" }
+            HLog.event("[Hchat:ChatPriority] ${stage}顺序：${top.joinToString(" > ")}")
+        }
+    }
+
     private fun logMissingOnce(username: String) {
         if (!missingLogged.compareAndSet(false, true)) return
         logger("优先级：无法为 $username 构造会话行，本次跳过（其它会话不受影响）", null)
@@ -393,6 +406,9 @@ private class ChatPriorityRuntime(
             return
         }
         mainHandler.post {
+            HLog.event(
+                "[Hchat:ChatPriority] 刷新执行：attempt=$attempt activity=${activity.javaClass.simpleName}"
+            )
             var shouldRetry = false
             runCatching {
                 val recycler = findConversationRecycler(activity.window?.decorView)
