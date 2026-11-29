@@ -88,6 +88,8 @@ private class ChatPriorityRuntime(
     private val applyLogged = AtomicBoolean(false)
     private val menuLogged = AtomicBoolean(false)
     private val missingLogged = AtomicBoolean(false)
+    private val refreshStages: MutableSet<String> =
+        java.util.Collections.synchronizedSet(HashSet<String>())
     /** 长按菜单项 → 会话用户名；菜单关闭后弱引用自然回收。 */
     private val menuTargets = java.util.Collections.synchronizedMap(WeakHashMap<android.view.MenuItem, String>())
     @Volatile private var pendingMenuTalker: String? = null
@@ -111,11 +113,16 @@ private class ChatPriorityRuntime(
         )
     }
 
+    /** 会话变更去抖后重新应用顺序；声明在 init 之前，避免初始化顺序问题。 */
+    private val defenderTask = Runnable { refreshHomeImmediately() }
+
     init {
         reload()
         listener = store.observe {
             reload()
             HLog.event("[Hchat:ChatPriority] 配置已更新 entries=$entryCount")
+            // 设置页与长按菜单共用同一份配置，任何一侧改动都立即刷新首页。
+            refreshHomeImmediately()
         }
         installConversationChangeDefender()
     }
@@ -134,8 +141,6 @@ private class ChatPriorityRuntime(
             }
         }.onFailure { logger("优先级：会话变更监听未安装，仅依赖分页刷新", it) }
     }
-
-    private val defenderTask = Runnable { refreshHomeImmediately() }
 
     private fun reload() {
         val usernames = store.usernames()
@@ -376,11 +381,14 @@ private class ChatPriorityRuntime(
         applyOrder(list) ?: return
     }
 
+    /** 一次应用的结果：是否改动、补入了多少条。 */
+    private data class ApplyResult(val changed: Boolean, val inserted: Int)
+
     /**
      * 真正的排序/补全逻辑，分页回调与“点击后即时刷新”共用。
-     * 返回 true 表示列表被改动；返回 null 表示列表不可变或没有可做的事。
+     * 返回 null 表示列表为空或没有可做的事。
      */
-    private fun applyOrder(list: MutableList<Any?>): Boolean? {
+    private fun applyOrder(list: MutableList<Any?>): ApplyResult? {
         if (list.isEmpty()) return null
         val priorities = priorityOrder
         if (priorities.isEmpty()) return null
@@ -389,7 +397,7 @@ private class ChatPriorityRuntime(
         val names = list.map { usernameOf(it).orEmpty() }
         val order = ChatPriorityPolicy.order(names, levelsNow)
         val reordered = order.indices.any { order[it] != it }
-        if (!reordered) return if (inserted > 0) true else false
+        if (!reordered) return ApplyResult(changed = inserted > 0, inserted = inserted)
         val snapshot = list.toList()
         val changed = runCatching {
             list.clear()
@@ -405,7 +413,7 @@ private class ChatPriorityRuntime(
                     "补入 $inserted 条（首次）"
             )
         }
-        return if (changed) true else null
+        return if (changed) ApplyResult(true, inserted) else null
     }
 
     /**
@@ -448,23 +456,59 @@ private class ChatPriorityRuntime(
 
     /**
      * 点击菜单后立即生效：直接改当前首页适配器的数据列表并通知刷新。
-     * 找不到列表时静默返回，下一次原生分页仍会应用顺序。
+     * 每个失败阶段只记一次日志，便于真机定位为什么没刷新。
      */
     private fun refreshHomeImmediately() {
         val activity = h.Hchat.hooks.api.core.WeChatApis.currentActivity()?.currentActivity()
-        if (activity == null) return
+        if (activity == null) {
+            refreshStageOnce("no-activity", "当前没有可用的 Activity")
+            return
+        }
         mainHandler.post {
             runCatching {
-                val recycler = findConversationRecycler(activity.window?.decorView) ?: return@post
-                val adapter = KavaReflector.invokeMethod(recycler, "getAdapter") ?: return@post
-                val field = adapterListField(adapter.javaClass) ?: return@post
+                val recycler = findConversationRecycler(activity.window?.decorView)
+                if (recycler == null) {
+                    refreshStageOnce("no-recycler", "界面里没找到 ConversationRecyclerView")
+                    return@post
+                }
+                val adapter = KavaReflector.invokeMethod(recycler, "getAdapter")
+                if (adapter == null) {
+                    refreshStageOnce("no-adapter", "会话列表没有 adapter")
+                    return@post
+                }
+                val field = adapterListField(adapter.javaClass)
+                if (field == null) {
+                    refreshStageOnce("no-list", "adapter 里没找到会话列表字段: ${adapter.javaClass.name}")
+                    return@post
+                }
                 @Suppress("UNCHECKED_CAST")
-                val list = KavaReflector.readField(field, adapter) as? MutableList<Any?> ?: return@post
-                if (applyOrder(list) != true) return@post
+                val list = KavaReflector.readField(field, adapter) as? MutableList<Any?> ?: run {
+                    refreshStageOnce("list-type", "会话列表不可变: ${adapter.javaClass.name}")
+                    return@post
+                }
+                val before = list.size
+                val result = applyOrder(list)
+                if (result == null) {
+                    refreshStageOnce("not-applicable", "没有可应用的优先级配置")
+                    return@post
+                }
+                if (!result.changed) {
+                    // 顺序本来就是对的（例如优先会话已在顶部），不需要刷新列表。
+                    HLog.event("[Hchat:ChatPriority] 点击后检查完成：顺序已正确，无需调整（${list.size} 条）")
+                    return@post
+                }
                 KavaReflector.invokeMethod(adapter, "notifyDataSetChanged")
-                HLog.event("[Hchat:ChatPriority] 点击后已即时刷新首页列表：${list.size} 条")
+                HLog.event(
+                    "[Hchat:ChatPriority] 点击后已即时刷新首页列表：$before→${list.size} 条，" +
+                        "补入 ${result.inserted} 条"
+                )
             }.onFailure { logger("优先级：即时刷新首页失败", it) }
         }
+    }
+
+    private fun refreshStageOnce(stage: String, detail: String) {
+        if (!refreshStages.add(stage)) return
+        logger("优先级：即时刷新未执行($stage) $detail", null)
     }
 
     private fun findConversationRecycler(root: android.view.View?): Any? {
