@@ -1,5 +1,9 @@
 # Hchat 功能框架
 
+## 6.7.7.47 优先级的长按菜单入口
+
+「优先级」新增首页会话列表长按菜单项：未设置显示「设为优先」，已设置显示「取消优先」。8.0.80/76 的会话长按菜单仍是 `onCreateContextMenu` 路径（RecyclerView 只把长按转发给同一个 LongClickListener，再交给 MMPopupMenu 回调），被长按会话在 listener 的 public String 字段里且菜单创建是同步调用；点击由同 listener 字段里的 `onMMMenuItemSelected` 分发。实现复用 `ConversationMenuLocator`，只依赖 `headercount:%d, postion:%d` 锚点，不写混淆类名；item→会话用弱表绑定并留兜底；只接自己的 item id，其余原样放行；关闭开关不注入。设置页入口保留。未真机验证。详见 [优先级长按菜单](CHAT_PRIORITY_MENU_6_7_7_47.md)。
+
 ## 6.7.7.46 新增「优先级」
 
 「聊天」分组新增「优先级」：给会话设置优先级后在首页会话列表排到前面。微信 8.0.80 的会话顺序完全由 SQL（flag desc，置顶为 bit62）决定且是游标分页，改 SQL 会破坏 `flag < :cursor` 导致丢会话，改 `getItem` 会让渲染与点击错位；因此在首页分页结果的**内存列表**上重排：命中配置的会话按配置顺序提前，其余保持原生顺序，不写数据库、不改置顶 flag、不同步服务器。限制是同页内提升（跨页不提升），新顺序在下次分页刷新时应用。设置页含开关、已设置列表与最近会话加入，配置存模块偏好。回归覆盖顺序策略 7 项；未真机验证。详见 [优先级功能](CHAT_PRIORITY_6_7_7_46.md)。

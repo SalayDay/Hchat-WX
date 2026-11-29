@@ -37,4 +37,7 @@ internal object ChatPriorityPolicy {
     /** 会话是否在优先级配置里；界面和诊断共用。 */
     fun isPrioritized(username: String?, priority: Map<String, Int>): Boolean =
         !username.isNullOrBlank() && priority.containsKey(username)
+
+    /** 长按菜单里显示的动作文案：已设置就显示取消，否则显示设为优先。 */
+    fun menuTitle(prioritized: Boolean): String = if (prioritized) "取消优先" else "设为优先"
 }

@@ -84,6 +84,11 @@ private class ChatPriorityRuntime(
     private val hookedMethods = ConcurrentHashMap.newKeySet<Method>()
     private val listFields = WeakHashMap<Class<*>, Field>()
     private val applyLogged = AtomicBoolean(false)
+    private val menuLogged = AtomicBoolean(false)
+    /** 长按菜单项 → 会话用户名；菜单关闭后弱引用自然回收。 */
+    private val menuTargets = java.util.Collections.synchronizedMap(WeakHashMap<android.view.MenuItem, String>())
+    @Volatile private var pendingMenuTalker: String? = null
+    @Volatile private var menuClickHookInstalled = false
     @Volatile private var levels: Map<String, Int> = emptyMap()
     @Volatile private var entryCount = 0
     private var listener: SharedPreferences.OnSharedPreferenceChangeListener? = null
@@ -122,17 +127,149 @@ private class ChatPriorityRuntime(
             DexInstallScheduler.runDexKitTask(Runnable {
                 cachedPageMethods().forEach(::hookPage)
             })
+            // 会话长按菜单：与仓库已有的“快捷设置备注和标签”共用同一个原生创建入口。
+            val menuInstalled = installConversationMenu()
             installFinished = true
             logger(
-                "优先级：已挂载 ${hookedMethods.size} 个首页分页入口，开关 ${if (enabled()) "开" else "关"}，" +
-                    "已设置 $entryCount 个会话",
+                "优先级：首页分页入口 ${hookedMethods.size} 个、长按菜单 ${if (menuInstalled) "已挂载" else "未命中"}，" +
+                    "开关 ${if (enabled()) "开" else "关"}，已设置 $entryCount 个会话",
                 null
             )
-            hookedMethods.isNotEmpty()
+            hookedMethods.isNotEmpty() || menuInstalled
         }.getOrElse {
             logger("优先级 Hook 安装失败", it)
             false
         }
+    }
+
+    /**
+     * 会话长按菜单：8.0.80 的原生入口是
+     * `onCreateContextMenu(ContextMenu, View, ContextMenuInfo)`，选中项由同一声明类里的
+     * `onMMMenuItemSelected(MenuItem, int)` 回调消费（与「快捷设置备注和标签」一致）。
+     */
+    private fun installConversationMenu(): Boolean {
+        val create = runCatching {
+            h.Hchat.hooks.items.quickcontactedit.ConversationMenuLocator
+                .menuCreateMethod(context, logger)
+        }.getOrNull() ?: return false
+        val hooked = runCatching {
+            HookRegistry.get().hook(create, ConversationMenuCreateHooker(this))
+        }.onFailure { logger("优先级：会话长按菜单挂载失败", it) }.isSuccess
+        return hooked
+    }
+
+    private class ConversationMenuCreateHooker(private val owner: ChatPriorityRuntime) : XposedInterface.Hooker {
+        override fun intercept(chain: XposedInterface.Chain): Any? {
+            val result = chain.proceed()
+            runCatching { owner.decorateConversationMenu(chain) }
+                .onFailure { owner.logMenuFailure(it) }
+            return result
+        }
+    }
+
+    /** 在原生菜单上补一项“设为优先/取消优先”，并挂上当前会话的点击回调。 */
+    private fun decorateConversationMenu(chain: XposedInterface.Chain) {
+        if (!enabled()) return
+        val menu = chain.args.getOrNull(0) as? android.view.ContextMenu ?: return
+        val listener = chain.thisObject ?: return
+        val talker = resolveSelectedTalker(listener) ?: return
+        if (!installMenuClickHook(listener)) return
+        val prioritized = ChatPriorityPolicy.isPrioritized(talker, levels)
+        runCatching { menu.removeItem(MENU_ITEM_ID) }
+        val groupId = runCatching { menu.getItem(0).groupId }.getOrDefault(0)
+        val item = menu.add(groupId, MENU_ITEM_ID, menu.size(), ChatPriorityPolicy.menuTitle(prioritized))
+        menuTargets[item] = talker
+        // 兜底：个别版本菜单项实例在点击前被重建时，仍能拿到这次长按的会话。
+        pendingMenuTalker = talker
+        if (menuLogged.compareAndSet(false, true)) {
+            HLog.event("[Hchat:ChatPriority] 会话长按菜单已加入「${item.title}」：$talker")
+        }
+    }
+
+    /**
+     * 被长按的会话：原生界面对象上同时有 Activity 字段和“当前选中会话”的 String 字段。
+     * 只接受确实是好友或群聊的用户名，避免把别的字符串当成会话。
+     */
+    private fun resolveSelectedTalker(listener: Any): String? {
+        val contacts = h.Hchat.hooks.api.core.WeChatApis.contacts() ?: return null
+        var current: Class<*>? = listener.javaClass
+        while (current != null && current != Any::class.java) {
+            for (field in KavaReflector.declaredFields(current)) {
+                if (field.type != String::class.java || Modifier.isStatic(field.modifiers)) continue
+                val value = (KavaReflector.readField(field, listener) as? String)?.trim().orEmpty()
+                if (value.isEmpty()) continue
+                val known = runCatching {
+                    contacts.isFriend(value) || contacts.isGroup(value)
+                }.getOrDefault(false)
+                if (known) return value
+            }
+            current = current.superclass
+        }
+        return null
+    }
+
+    /** 会话菜单的选中回调挂在界面对象的某个回调实例上，按方法名与形状定位。 */
+    private fun installMenuClickHook(listener: Any): Boolean {
+        if (menuClickHookInstalled) return true
+        val callback = KavaReflector.declaredFields(listener.javaClass)
+            .filterNot { Modifier.isStatic(it.modifiers) }
+            .mapNotNull { KavaReflector.readField(it, listener) }
+            .firstOrNull { candidate ->
+                KavaReflector.findMethod(
+                    candidate.javaClass,
+                    "onMMMenuItemSelected",
+                    android.view.MenuItem::class.java,
+                    Integer.TYPE
+                ) != null
+            } ?: return false
+        val method = KavaReflector.findMethod(
+            callback.javaClass,
+            "onMMMenuItemSelected",
+            android.view.MenuItem::class.java,
+            Integer.TYPE
+        ) ?: return false
+        if (method.returnType != Void.TYPE) return false
+        return runCatching {
+            HookRegistry.get().hook(method, MenuClickHooker(this))
+            menuClickHookInstalled = true
+            true
+        }.onFailure { logger("优先级：会话菜单点击回调挂载失败", it) }.getOrDefault(false)
+    }
+
+    private class MenuClickHooker(private val owner: ChatPriorityRuntime) : XposedInterface.Hooker {
+        override fun intercept(chain: XposedInterface.Chain): Any? {
+            val item = chain.args.firstNotNullOfOrNull { it as? android.view.MenuItem }
+                ?: return chain.proceed()
+            if (item.itemId != MENU_ITEM_ID) return chain.proceed()
+            val talker = owner.menuTargets.remove(item)
+                ?: owner.pendingMenuTalker
+                ?: return chain.proceed()
+            owner.pendingMenuTalker = null
+            runCatching { owner.togglePriority(talker) }
+                .onFailure { owner.logMenuFailure(it) }
+            return null
+        }
+    }
+
+    private fun togglePriority(talker: String) {
+        val current = store.usernames()
+        val prioritized = current.contains(talker)
+        val success = if (prioritized) store.remove(talker) else store.add(talker)
+        reload()
+        val message = when {
+            !success -> "优先级保存失败"
+            prioritized -> "已取消优先"
+            else -> "已设为优先，返回首页刷新后生效"
+        }
+        val activity = h.Hchat.hooks.api.core.WeChatApis.currentActivity()?.currentActivity()
+        if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+            android.widget.Toast.makeText(activity, message, android.widget.Toast.LENGTH_SHORT).show()
+        }
+        HLog.event("[Hchat:ChatPriority] 长按菜单切换成功：$talker prioritized=${!prioritized} total=$entryCount")
+    }
+
+    fun logMenuFailure(error: Throwable) {
+        if (menuLogged.compareAndSet(false, true)) logger("优先级：会话菜单处理异常", error)
     }
 
     private fun hookPage(page: Method) {
@@ -231,6 +368,8 @@ private class ChatPriorityRuntime(
 
     fun destroy() {
         hookedMethods.clear()
+        menuTargets.clear()
+        pendingMenuTalker = null
         listener?.let { store.stopObserving(it) }
         listener = null
         synchronized(listFields) { listFields.clear() }
@@ -255,5 +394,7 @@ private class ChatPriorityRuntime(
     private companion object {
         const val CACHE_PAGES = "chat_priority_pages_v1"
         const val CONVERSATION_PACKAGE = "com.tencent.mm.storage."
+        /** 会话长按菜单项 ID（H C P R = Hchat Chat PRiority）。 */
+        const val MENU_ITEM_ID = 0x48435052
     }
 }

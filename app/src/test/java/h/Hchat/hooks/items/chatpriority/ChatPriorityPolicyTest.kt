@@ -49,4 +49,9 @@ class ChatPriorityPolicyTest {
         assertFalse(ChatPriorityPolicy.isPrioritized(null, priority))
         assertFalse(ChatPriorityPolicy.isPrioritized("", priority))
     }
+
+    @Test fun longPressMenuTitleReflectsCurrentState() {
+        assertEquals("设为优先", ChatPriorityPolicy.menuTitle(prioritized = false))
+        assertEquals("取消优先", ChatPriorityPolicy.menuTitle(prioritized = true))
+    }
 }
