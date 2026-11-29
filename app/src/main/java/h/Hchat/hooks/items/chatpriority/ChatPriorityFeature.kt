@@ -81,18 +81,23 @@ private class ChatPriorityRuntime(
         "Hchat_chat_priority_cache"
     )
     private val store = ChatPriorityStore(context.hostContext())
+    private val rows = ChatPriorityRows(context, logger)
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val hookedMethods = ConcurrentHashMap.newKeySet<Method>()
     private val listFields = WeakHashMap<Class<*>, Field>()
     private val applyLogged = AtomicBoolean(false)
     private val menuLogged = AtomicBoolean(false)
+    private val missingLogged = AtomicBoolean(false)
     /** 长按菜单项 → 会话用户名；菜单关闭后弱引用自然回收。 */
     private val menuTargets = java.util.Collections.synchronizedMap(WeakHashMap<android.view.MenuItem, String>())
     @Volatile private var pendingMenuTalker: String? = null
     @Volatile private var menuClickHookInstalled = false
     @Volatile private var levels: Map<String, Int> = emptyMap()
+    @Volatile private var priorityOrder: List<String> = emptyList()
     @Volatile private var entryCount = 0
     private var listener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     @Volatile private var installFinished = false
+    private var conversationSubscription: h.Hchat.hooks.api.conversation.WeChatConversationChangeApi.Subscription? = null
 
     private val enabled = HotConfig.flag(
         ChatPriorityFeature.ID,
@@ -112,11 +117,30 @@ private class ChatPriorityRuntime(
             reload()
             HLog.event("[Hchat:ChatPriority] 配置已更新 entries=$entryCount")
         }
+        installConversationChangeDefender()
     }
+
+    /**
+     * 微信收到新消息时会局部更新会话（把该会话挪到最前），这会临时把优先会话挤下去。
+     * 这里监听模块已有的会话变更事件，做 300ms 去抖后重新应用一次顺序，把优先会话拉回顶部。
+     */
+    private fun installConversationChangeDefender() {
+        runCatching {
+            val changes = h.Hchat.hooks.api.core.WeChatApis.conversationChanges() ?: return
+            conversationSubscription = changes.subscribe {
+                if (!enabled() || priorityOrder.isEmpty()) return@subscribe
+                mainHandler.removeCallbacks(defenderTask)
+                mainHandler.postDelayed(defenderTask, DEFENDER_DELAY_MS)
+            }
+        }.onFailure { logger("优先级：会话变更监听未安装，仅依赖分页刷新", it) }
+    }
+
+    private val defenderTask = Runnable { refreshHomeImmediately() }
 
     private fun reload() {
         val usernames = store.usernames()
         entryCount = usernames.size
+        priorityOrder = usernames
         levels = usernames.withIndex().associate { (index, name) -> name to index }
     }
 
@@ -266,6 +290,8 @@ private class ChatPriorityRuntime(
             android.widget.Toast.makeText(activity, message, android.widget.Toast.LENGTH_SHORT).show()
         }
         HLog.event("[Hchat:ChatPriority] 长按菜单切换成功：$talker prioritized=${!prioritized} total=$entryCount")
+        // 点击完立即生效：改当前首页列表并通知刷新，不必等微信下一次原生分页。
+        refreshHomeImmediately()
     }
 
     fun logMenuFailure(error: Throwable) {
@@ -338,38 +364,143 @@ private class ChatPriorityRuntime(
     }
 
     /**
-     * 就地重排分页结果的内存列表：优先级会话按配置顺序提前，其余保持原生顺序。
-     * 任何一步不满足（关闭开关、无配置、列表不可变）都原样返回，绝不影响原生列表。
+     * 就地重排分页结果的内存列表：
+     * 1. 配置里但本页没有的会话，按 username 从 ConversationStorage 取实体（或造空实体）后插进来；
+     * 2. 命中的会话按配置顺序排最前，其余保持原生顺序（原生置顶也被压到优先级之后）。
      */
     fun reorder(pageResult: Any?, listField: Field) {
         if (!enabled()) return
-        val levelsNow = levels
-        if (levelsNow.isEmpty()) return
+        if (levels.isEmpty()) return
         @Suppress("UNCHECKED_CAST")
         val list = KavaReflector.readField(listField, pageResult) as? MutableList<Any?> ?: return
-        if (list.size < 2) return
+        applyOrder(list) ?: return
+    }
+
+    /**
+     * 真正的排序/补全逻辑，分页回调与“点击后即时刷新”共用。
+     * 返回 true 表示列表被改动；返回 null 表示列表不可变或没有可做的事。
+     */
+    private fun applyOrder(list: MutableList<Any?>): Boolean? {
+        if (list.isEmpty()) return null
+        val priorities = priorityOrder
+        if (priorities.isEmpty()) return null
+        val levelsNow = levels
+        val inserted = insertMissingPriorities(list, priorities)
         val names = list.map { usernameOf(it).orEmpty() }
         val order = ChatPriorityPolicy.order(names, levelsNow)
-        if (order.indices.all { order[it] == it }) return
+        val reordered = order.indices.any { order[it] != it }
+        if (!reordered) return if (inserted > 0) true else false
         val snapshot = list.toList()
-        runCatching {
+        val changed = runCatching {
             list.clear()
             order.forEach { list.add(snapshot[it]) }
+            true
         }.onFailure {
-            // 列表不可变时恢复原顺序失败也不影响宿主：微信下一次分页会重建。
             logger("优先级：重排失败，保留原生顺序", it)
-            return
-        }
-        if (applyLogged.compareAndSet(false, true)) {
+        }.getOrDefault(false)
+        if (changed && applyLogged.compareAndSet(false, true)) {
             val moved = order.takeWhile { index -> names.getOrNull(index) in levelsNow }.size
-            HLog.event("[Hchat:ChatPriority] 已重排首页会话：本页 ${list.size} 条，其中优先级命中 $moved 条（首次）")
+            HLog.event(
+                "[Hchat:ChatPriority] 已重排首页会话：本页 ${list.size} 条，优先级命中 $moved 条，" +
+                    "补入 $inserted 条（首次）"
+            )
         }
+        return if (changed) true else null
+    }
+
+    /**
+     * 把配置里存在、但当前页没有的会话补进列表。
+     *
+     * 优先用微信自己的 ConversationStorage 按 username 查询；连记录都没有时创建一个
+     * 只带 username 的空会话实体。行对象用本页第一条真实行做模板克隆，避免缺字段崩溃。
+     * 任何一步失败都只跳过该会话，绝不把首页拖崩。
+     */
+    private fun insertMissingPriorities(list: MutableList<Any?>, priorities: List<String>): Int {
+        val template = list.firstOrNull() ?: return 0
+        val entityClass = rows.entityClass(template)
+        val present = list.asSequence().mapNotNull { usernameOf(it) }.toHashSet()
+        var inserted = 0
+        for (username in priorities) {
+            if (username in present) continue
+            val entity = rows.nativeConversation(template, username)
+                ?: rows.virtualConversation(entityClass, username)
+            if (entity == null) {
+                logMissingOnce(username)
+                continue
+            }
+            val row = rows.cloneRowFor(template, entity, username) ?: run {
+                logMissingOnce(username)
+                null
+            } ?: continue
+            if (list.any { usernameOf(it) == username }) continue
+            // 插到最前即可，最终顺序由 ChatPriorityPolicy 统一决定。
+            list.add(inserted, row)
+            present += username
+            inserted++
+        }
+        return inserted
+    }
+
+    private fun logMissingOnce(username: String) {
+        if (!missingLogged.compareAndSet(false, true)) return
+        logger("优先级：无法为 $username 构造会话行，本次跳过（其它会话不受影响）", null)
+    }
+
+    /**
+     * 点击菜单后立即生效：直接改当前首页适配器的数据列表并通知刷新。
+     * 找不到列表时静默返回，下一次原生分页仍会应用顺序。
+     */
+    private fun refreshHomeImmediately() {
+        val activity = h.Hchat.hooks.api.core.WeChatApis.currentActivity()?.currentActivity()
+        if (activity == null) return
+        mainHandler.post {
+            runCatching {
+                val recycler = findConversationRecycler(activity.window?.decorView) ?: return@post
+                val adapter = KavaReflector.invokeMethod(recycler, "getAdapter") ?: return@post
+                val field = adapterListField(adapter.javaClass) ?: return@post
+                @Suppress("UNCHECKED_CAST")
+                val list = KavaReflector.readField(field, adapter) as? MutableList<Any?> ?: return@post
+                if (applyOrder(list) != true) return@post
+                KavaReflector.invokeMethod(adapter, "notifyDataSetChanged")
+                HLog.event("[Hchat:ChatPriority] 点击后已即时刷新首页列表：${list.size} 条")
+            }.onFailure { logger("优先级：即时刷新首页失败", it) }
+        }
+    }
+
+    private fun findConversationRecycler(root: android.view.View?): Any? {
+        var current = root
+        val queue = ArrayDeque<android.view.View>()
+        current?.let { queue.addLast(it) }
+        while (queue.isNotEmpty()) {
+            val view = queue.removeLast()
+            if (view.javaClass.name.endsWith(CONVERSATION_RECYCLER, ignoreCase = false)) return view
+            if (view is android.view.ViewGroup) {
+                for (index in 0 until view.childCount) queue.addLast(view.getChildAt(index))
+            }
+        }
+        return null
+    }
+
+    /** 适配器里的会话列表：类层次上第一个 List 字段（与微信自身持有的同一份引用）。 */
+    private fun adapterListField(adapterClass: Class<*>): Field? = synchronized(listFields) {
+        var current: Class<*>? = adapterClass
+        while (current != null && current != Any::class.java) {
+            val field = KavaReflector.declaredFields(current).firstOrNull {
+                !Modifier.isStatic(it.modifiers) && List::class.java.isAssignableFrom(it.type)
+            }
+            if (field != null) return field
+            current = current.superclass
+        }
+        null
     }
 
     fun destroy() {
         hookedMethods.clear()
         menuTargets.clear()
         pendingMenuTalker = null
+        mainHandler.removeCallbacks(defenderTask)
+        runCatching { conversationSubscription?.unsubscribe() }
+        conversationSubscription = null
         listener?.let { store.stopObserving(it) }
         listener = null
         synchronized(listFields) { listFields.clear() }
@@ -396,5 +527,9 @@ private class ChatPriorityRuntime(
         const val CONVERSATION_PACKAGE = "com.tencent.mm.storage."
         /** 会话长按菜单项 ID（H C P R = Hchat Chat PRiority）。 */
         const val MENU_ITEM_ID = 0x48435052
+        /** 首页会话列表的真实类名后缀（8.0.80/76 均为此名，仅用于定位视图）。 */
+        const val CONVERSATION_RECYCLER = "ConversationRecyclerView"
+        /** 新消息局部更新后的去抖，避免每条消息都刷新一次。 */
+        const val DEFENDER_DELAY_MS = 300L
     }
 }

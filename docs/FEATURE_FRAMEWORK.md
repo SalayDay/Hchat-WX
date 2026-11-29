@@ -1,5 +1,9 @@
 # Hchat 功能框架
 
+## 6.7.7.48 优先级：补全沉底会话与即时刷新
+
+优先级不再只重排当前页：遍历配置里的会话，缺失的用 ConversationStorage（DexKit 锚点 `get null with username:` 定位，8.0.80 为 `m4#p(String)`）查询真实会话实体，查不到则反射创建空实体；用本页第一条真实行克隆出可渲染的行对象插入列表并去重。切换优先后立即找到 `ConversationRecyclerView` 的适配器列表重排并 `notifyDataSetChanged()`，不再等原生分页；同时监听会话变更事件，300ms 去抖后重新应用顺序，避免新消息把优先会话挤下去。排序恒为「优先会话 → 微信原生置顶 → 普通会话」。克隆行的联系人字段沿用模板，头像可能不对；直接改适配器列表与微信 MvvmList 属两条路径，若真机出现错位应回退为仅分页刷新。未真机验证。详见 [优先级升级](CHAT_PRIORITY_TOP_6_7_7_48.md)。
+
 ## 6.7.7.47 优先级的长按菜单入口
 
 「优先级」新增首页会话列表长按菜单项：未设置显示「设为优先」，已设置显示「取消优先」。8.0.80/76 的会话长按菜单仍是 `onCreateContextMenu` 路径（RecyclerView 只把长按转发给同一个 LongClickListener，再交给 MMPopupMenu 回调），被长按会话在 listener 的 public String 字段里且菜单创建是同步调用；点击由同 listener 字段里的 `onMMMenuItemSelected` 分发。实现复用 `ConversationMenuLocator`，只依赖 `headercount:%d, postion:%d` 锚点，不写混淆类名；item→会话用弱表绑定并留兜底；只接自己的 item id，其余原样放行；关闭开关不注入。设置页入口保留。未真机验证。详见 [优先级长按菜单](CHAT_PRIORITY_MENU_6_7_7_47.md)。

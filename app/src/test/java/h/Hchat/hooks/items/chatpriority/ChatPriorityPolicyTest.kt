@@ -54,4 +54,22 @@ class ChatPriorityPolicyTest {
         assertEquals("设为优先", ChatPriorityPolicy.menuTitle(prioritized = false))
         assertEquals("取消优先", ChatPriorityPolicy.menuTitle(prioritized = true))
     }
+
+    @Test fun modulePriorityOutranksNativePinnedConversations() {
+        // 原生顺序里 pinned（微信置顶）本来在最前；优先级会话必须压过它。
+        val native = listOf("pinned-a", "pinned-b", "normal-a", "normal-b")
+        val priority = mapOf("normal-b" to 0, "pinned-b" to 1)
+        val order = ChatPriorityPolicy.order(native, priority)
+        assertEquals(
+            listOf("normal-b", "pinned-b", "pinned-a", "normal-a"),
+            order.map { native[it] }
+        )
+    }
+
+    @Test fun newlyInsertedPriorityRowLandsBeforePinnedRows() {
+        // 补进来的行会追加到列表尾部，但排序必须把它排到所有原生置顶之前。
+        val withInserted = listOf("pinned-a", "normal-a", "late-priority")
+        val order = ChatPriorityPolicy.order(withInserted, mapOf("late-priority" to 0))
+        assertEquals(listOf("late-priority", "pinned-a", "normal-a"), order.map { withInserted[it] })
+    }
 }
