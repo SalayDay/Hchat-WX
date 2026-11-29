@@ -118,6 +118,8 @@ private class ChatImmersionRuntime(
     private val reapplyScheduled =
         Collections.synchronizedMap(WeakHashMap<View, AtomicBoolean>())
     private val logged = Collections.synchronizedSet(HashSet<String>())
+    /** 本次取色的来源（theme/view/fallback），只用于日志定位。 */
+    @Volatile private var colorSource = ""
     /** 原状态栏颜色 / 原图标亮色标记，关闭功能时逐项还原。 */
     private val originalStatusBarColors = Collections.synchronizedMap(WeakHashMap<Activity, Int>())
     private val originalLightStatusBar = Collections.synchronizedMap(WeakHashMap<Activity, Boolean>())
@@ -224,7 +226,7 @@ private class ChatImmersionRuntime(
         logOnce(
             "聊天沉浸式：${activity.javaClass.simpleName} 命中标题栏/输入面板 " +
                 "${hits.first}/${hits.second} 个；状态栏与标题栏已按页面底色沉浸" +
-                "（#${Integer.toHexString(pageColor and 0xFFFFFF)}）；页面背景层=" +
+                "（#${Integer.toHexString(pageColor and 0xFFFFFF)}，取色=$colorSource）；页面背景层=" +
                 (if (immersivePage) "已透明（全局背景已开启）" else "保留（全局背景未开启）")
         )
     }
@@ -232,10 +234,21 @@ private class ChatImmersionRuntime(
     /**
      * 取当前页面的底色，作为状态栏与标题遮罩的颜色。
      *
-     * 优先按满屏纯色背景识别（微信大多数页面就是一层纯色 root），其次读主题的
-     * `windowBackground`，最后按深色模式回退到微信自己的深浅底色。
+     * 先读主题的 `windowBackground`：它才是微信页面真正的底色。之前先扫满屏视图，
+     * 会命中页面上层的深色遮罩（实测拿到过 #111111/#303030），导致状态栏偏黑。
+     * 主题取不到时再退回“满屏纯色视图”，最后按深色模式回退。
      */
     private fun pageBackgroundColor(activity: Activity, decor: ViewGroup): Int {
+        val themed = runCatching {
+            val typed = activity.theme.obtainStyledAttributes(intArrayOf(android.R.attr.windowBackground))
+            val drawable = typed.getDrawable(0)
+            typed.recycle()
+            (drawable as? ColorDrawable)?.color
+        }.getOrNull()
+        if (themed != null && Color.alpha(themed) >= 0xF0) {
+            colorSource = "theme"
+            return themed
+        }
         var found: Int? = null
         val screenHeight = activity.resources.displayMetrics.heightPixels
         traverse(decor) { view ->
@@ -243,19 +256,22 @@ private class ChatImmersionRuntime(
             if (view.height < screenHeight * 0.6f) return@traverse
             val color = (view.background as? ColorDrawable)?.color ?: return@traverse
             if (Color.alpha(color) < 0xF0) return@traverse
+            if (isVeryDark(color)) return@traverse
             found = color
         }
-        found?.let { return it }
-        val themed = runCatching {
-            val typed = activity.theme.obtainStyledAttributes(intArrayOf(android.R.attr.windowBackground))
-            val drawable = typed.getDrawable(0)
-            typed.recycle()
-            (drawable as? ColorDrawable)?.color
-        }.getOrNull()
-        themed?.let { if (Color.alpha(it) >= 0xF0) return it }
+        found?.let {
+            colorSource = "view"
+            return it
+        }
         val night = (activity.resources.configuration.uiMode and
             Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        colorSource = "fallback"
         return if (night) DARK_PAGE else LIGHT_PAGE
+    }
+
+    private fun isVeryDark(color: Int): Boolean {
+        val gray = 0.299 * Color.red(color) + 0.587 * Color.green(color) + 0.114 * Color.blue(color)
+        return gray < 0x28
     }
 
     /**

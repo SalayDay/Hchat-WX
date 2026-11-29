@@ -456,24 +456,34 @@ private class ChatPriorityRuntime(
 
     /**
      * 点击菜单后立即生效：直接改当前首页适配器的数据列表并通知刷新。
-     * 每个失败阶段只记一次日志，便于真机定位为什么没刷新。
+     * 首页 UI 可能还没就绪（启动早期），所以最多重试 3 次；每次用户操作重新记录诊断。
      */
     private fun refreshHomeImmediately() {
+        refreshStages.clear()
+        attemptRefresh(0)
+    }
+
+    private fun attemptRefresh(attempt: Int) {
         val activity = h.Hchat.hooks.api.core.WeChatApis.currentActivity()?.currentActivity()
         if (activity == null) {
-            refreshStageOnce("no-activity", "当前没有可用的 Activity")
+            if (attempt < MAX_REFRESH_ATTEMPTS - 1) {
+                mainHandler.postDelayed({ attemptRefresh(attempt + 1) }, REFRESH_RETRY_DELAY_MS)
+            } else {
+                refreshStageOnce("no-activity", "当前没有可用的 Activity")
+            }
             return
         }
         mainHandler.post {
+            var shouldRetry = false
             runCatching {
                 val recycler = findConversationRecycler(activity.window?.decorView)
                 if (recycler == null) {
-                    refreshStageOnce("no-recycler", "界面里没找到 ConversationRecyclerView")
+                    shouldRetry = true
                     return@post
                 }
                 val adapter = KavaReflector.invokeMethod(recycler, "getAdapter")
                 if (adapter == null) {
-                    refreshStageOnce("no-adapter", "会话列表没有 adapter")
+                    shouldRetry = true
                     return@post
                 }
                 val field = adapterListField(adapter.javaClass)
@@ -503,6 +513,14 @@ private class ChatPriorityRuntime(
                         "补入 ${result.inserted} 条"
                 )
             }.onFailure { logger("优先级：即时刷新首页失败", it) }
+            if (shouldRetry && attempt < MAX_REFRESH_ATTEMPTS - 1) {
+                mainHandler.postDelayed({ attemptRefresh(attempt + 1) }, REFRESH_RETRY_DELAY_MS)
+            } else if (shouldRetry) {
+                refreshStageOnce(
+                    "no-recycler",
+                    "重试 $MAX_REFRESH_ATTEMPTS 次仍未找到会话列表视图"
+                )
+            }
         }
     }
 
@@ -512,17 +530,24 @@ private class ChatPriorityRuntime(
     }
 
     private fun findConversationRecycler(root: android.view.View?): Any? {
-        var current = root
+        var fallback: Any? = null
         val queue = ArrayDeque<android.view.View>()
-        current?.let { queue.addLast(it) }
+        root?.let { queue.addLast(it) }
         while (queue.isNotEmpty()) {
             val view = queue.removeLast()
-            if (view.javaClass.name.endsWith(CONVERSATION_RECYCLER, ignoreCase = false)) return view
+            val name = view.javaClass.name
+            if (name.contains(RECYCLER_VIEW)) {
+                if (name.contains(CONVERSATION_RECYCLER)) return view
+                if (fallback == null) {
+                    val adapter = runCatching { KavaReflector.invokeMethod(view, "getAdapter") }.getOrNull()
+                    if (adapter != null && adapter.javaClass.name.contains("onversation")) fallback = view
+                }
+            }
             if (view is android.view.ViewGroup) {
                 for (index in 0 until view.childCount) queue.addLast(view.getChildAt(index))
             }
         }
-        return null
+        return fallback
     }
 
     /** 适配器里的会话列表：类层次上第一个 List 字段（与微信自身持有的同一份引用）。 */
@@ -573,6 +598,11 @@ private class ChatPriorityRuntime(
         const val MENU_ITEM_ID = 0x48435052
         /** 首页会话列表的真实类名后缀（8.0.80/76 均为此名，仅用于定位视图）。 */
         const val CONVERSATION_RECYCLER = "ConversationRecyclerView"
+        /** 兜底：任意 RecyclerView，用 adapter 类名里是否含 conversation 再确认。 */
+        const val RECYCLER_VIEW = "RecyclerView"
+        /** 首页 UI 可能还没创建，最多重试 3 次。 */
+        const val MAX_REFRESH_ATTEMPTS = 3
+        const val REFRESH_RETRY_DELAY_MS = 250L
         /** 新消息局部更新后的去抖，避免每条消息都刷新一次。 */
         const val DEFENDER_DELAY_MS = 300L
     }
