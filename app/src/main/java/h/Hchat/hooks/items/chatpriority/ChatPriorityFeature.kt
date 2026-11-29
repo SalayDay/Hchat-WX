@@ -92,6 +92,10 @@ private class ChatPriorityRuntime(
     @Volatile private var pendingMenuActivity: android.app.Activity? = null
     @Volatile private var menuClickHookInstalled = false
     @Volatile private var levels: Map<String, Int> = emptyMap()
+    /** 同级排序依据：最后设置的排最前。 */
+    @Volatile private var setTimes: Map<String, Long> = emptyMap()
+    /** 最近一次见到的 Activity（分页 Hook / 长按菜单），不依赖 WeChatApis 的全局活动查询。 */
+    @Volatile private var lastActivity: java.lang.ref.WeakReference<android.app.Activity>? = null
     @Volatile private var entryCount = 0
     @Volatile private var installFinished = false
     private var conversationSubscription: h.Hchat.hooks.api.conversation.WeChatConversationChangeApi.Subscription? = null
@@ -112,9 +116,51 @@ private class ChatPriorityRuntime(
     }
 
     private fun reload() {
-        val snapshot = store.levels()
+        val snapshot = store.entries()
         entryCount = snapshot.size
-        levels = snapshot
+        levels = snapshot.mapValues { it.value.level }
+        setTimes = snapshot.mapValues { it.value.setAt }
+    }
+
+    /** 记住当前 Activity：分页 Hook 的数据源对象里有 Context，长按菜单里有 Activity。 */
+    private fun captureActivity(source: Any?) {
+        if (source == null) return
+        val activity = activityOf(source) ?: return
+        lastActivity = java.lang.ref.WeakReference(activity)
+    }
+
+    private fun activityOf(source: Any?): android.app.Activity? {
+        if (source is android.app.Activity) return source
+        if (source is android.content.Context) return unwrapActivity(source)
+        var current: Class<*>? = source?.javaClass
+        while (current != null && current != Any::class.java) {
+            for (field in KavaReflector.declaredFields(current)) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                if (!android.content.Context::class.java.isAssignableFrom(field.type)) continue
+                val context = KavaReflector.readField(field, source) as? android.content.Context
+                unwrapActivity(context)?.let { return it }
+            }
+            current = current.superclass
+        }
+        return null
+    }
+
+    private fun unwrapActivity(context: android.content.Context?): android.app.Activity? {
+        var current = context
+        var depth = 0
+        while (current != null && depth < 8) {
+            if (current is android.app.Activity) return current
+            current = (current as? android.content.ContextWrapper)?.baseContext
+            depth++
+        }
+        return null
+    }
+
+    private fun currentActivity(hint: android.app.Activity? = null): android.app.Activity? {
+        hint?.let { if (!it.isFinishing && !it.isDestroyed) return it }
+        lastActivity?.get()?.let { if (!it.isFinishing && !it.isDestroyed) return it }
+        return h.Hchat.hooks.api.core.WeChatApis.currentActivity()?.currentActivity()
+            ?.takeIf { !it.isFinishing && !it.isDestroyed }
     }
 
     /**
@@ -245,7 +291,7 @@ private class ChatPriorityRuntime(
         if (levelsNow.isEmpty()) return null
         val inserted = insertMissingPriorities(list, levelsNow)
         val line = list.map { ChatPriorityPolicy.Row(usernameOf(it).orEmpty(), timeOf(it)) }
-        val order = ChatPriorityPolicy.order(line, levelsNow)
+        val order = ChatPriorityPolicy.order(line, levelsNow, setTimes)
         val reordered = order.indices.any { order[it] != it }
         if (!reordered) return ApplyResult(changed = inserted > 0, inserted = inserted)
         val snapshot = list.toList()
@@ -305,6 +351,8 @@ private class ChatPriorityRuntime(
         private val listField: Field
     ) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
+            // 分页数据源对象里带着 Context，顺手记住 Activity，供保存后的即时刷新使用。
+            runCatching { runtime.captureActivity(chain.thisObject) }
             val result = chain.proceed()
             // 分页结果出来后立刻重排 + 补入沉底会话；失败只影响本功能。
             runCatching { runtime.reorder(result, listField) }
@@ -320,25 +368,25 @@ private class ChatPriorityRuntime(
 
     // ------------------------------------------------------------------ 刷新
 
-    private fun refreshHomeImmediately() {
+    private fun refreshHomeImmediately(hint: android.app.Activity? = null) {
         refreshStages.clear()
         // 入口必打一条：否则“保存了但没刷新”只能靠猜。
-        HLog.event("[Hchat:ChatPriority] 触发即时刷新：entries=${levels.size}")
-        attemptRefresh(0)
+        HLog.event("[Hchat:ChatPriority] 触发即时刷新：entries=${levels.size} hint=${hint?.javaClass?.simpleName}")
+        attemptRefresh(hint, 0)
     }
 
-    private fun attemptRefresh(attempt: Int) {
+    private fun attemptRefresh(hint: android.app.Activity?, attempt: Int) {
         // 整个尝试包在 runCatching 里：Activity 查询等前置步骤一旦抛异常，
         // 之前会静默消失在 SharedPreferences 回调里，看起来就是“保存了但没刷新”。
-        runCatching { attemptRefreshInner(attempt) }
+        runCatching { attemptRefreshInner(hint, attempt) }
             .onFailure { logger("优先级：即时刷新异常（attempt=$attempt）", it) }
     }
 
-    private fun attemptRefreshInner(attempt: Int) {
-        val activity = h.Hchat.hooks.api.core.WeChatApis.currentActivity()?.currentActivity()
+    private fun attemptRefreshInner(hint: android.app.Activity?, attempt: Int) {
+        val activity = currentActivity(hint)
         if (activity == null) {
             if (attempt < MAX_REFRESH_ATTEMPTS - 1) {
-                mainHandler.postDelayed({ attemptRefresh(attempt + 1) }, REFRESH_RETRY_DELAY_MS)
+                mainHandler.postDelayed({ attemptRefresh(hint, attempt + 1) }, REFRESH_RETRY_DELAY_MS)
             } else {
                 refreshStageOnce("no-activity", "当前没有可用的 Activity")
             }
@@ -392,7 +440,7 @@ private class ChatPriorityRuntime(
                 )
             }.onFailure { logger("优先级：即时刷新首页失败", it) }
             if (shouldRetry && attempt < MAX_REFRESH_ATTEMPTS - 1) {
-                mainHandler.postDelayed({ attemptRefresh(attempt + 1) }, REFRESH_RETRY_DELAY_MS)
+                mainHandler.postDelayed({ attemptRefresh(hint, attempt + 1) }, REFRESH_RETRY_DELAY_MS)
             } else if (shouldRetry) {
                 refreshStageOnce("no-recycler", "重试 $MAX_REFRESH_ATTEMPTS 次仍未找到会话列表视图")
             }
@@ -476,6 +524,7 @@ private class ChatPriorityRuntime(
         menuTargets[item] = talker
         pendingMenuTalker = talker
         pendingMenuActivity = resolveActivity(listener)
+        pendingMenuActivity?.let { captureActivity(it) }
         if (menuLogged.compareAndSet(false, true)) {
             HLog.event("[Hchat:ChatPriority] 会话长按菜单已加入「${item.title}」：$talker")
         }
@@ -583,7 +632,7 @@ private class ChatPriorityRuntime(
         when (result) {
             ChatPriorityStore.SetResult.OK,
             ChatPriorityStore.SetResult.REMOVED,
-            ChatPriorityStore.SetResult.UNCHANGED -> refreshHomeImmediately()
+            ChatPriorityStore.SetResult.UNCHANGED -> refreshHomeImmediately(activity)
             else -> Unit
         }
     }

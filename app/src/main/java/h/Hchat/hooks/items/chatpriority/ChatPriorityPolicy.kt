@@ -5,8 +5,8 @@ package h.Hchat.hooks.items.chatpriority
  *
  * 规则（与产品约定一致）：
  * 1. 1~10 为有效优先级，**数值越小越靠前**：1 在最顶，然后 2、3 … 10；
- * 2. 未设置（0）排在所有 1~10 之后，且保持微信原生顺序（原生置顶仍在自己那一段的最前）；
- * 3. 同级之间按**微信原生最新消息时间倒序**，时间相同再按原始位置，保证排序稳定；
+ * 2. 未设置（0）排在所有 1~10 之后，且保持微信原生顺序；
+ * 3. 同级之间按**设置时间倒序**（最后设置的排最前），时间相同再按最新消息时间倒序；
  * 4. 有效优先会话永远压制微信原生置顶与普通会话。
  */
 internal object ChatPriorityPolicy {
@@ -22,8 +22,13 @@ internal object ChatPriorityPolicy {
      *
      * @param rows   当前页按原生顺序排列的行
      * @param levels 配置：wxid → 1~10
+     * @param setAt  配置的设置时间：wxid → 毫秒（决定同级先后）
      */
-    fun order(rows: List<Row>, levels: Map<String, Int>): List<Int> {
+    fun order(
+        rows: List<Row>,
+        levels: Map<String, Int>,
+        setAt: Map<String, Long> = emptyMap()
+    ): List<Int> {
         if (rows.isEmpty()) return emptyList()
         if (levels.isEmpty()) return rows.indices.toList()
         val prioritized = ArrayList<Int>()
@@ -38,6 +43,7 @@ internal object ChatPriorityPolicy {
         if (prioritized.isEmpty()) return rows.indices.toList()
         prioritized.sortWith(
             compareBy<Int> { effectiveLevel(levels[rows[it].username]) }
+                .thenByDescending { setAt[rows[it].username] ?: 0L }
                 .thenByDescending { rows[it].time }
                 .thenBy { it }
         )
@@ -51,7 +57,8 @@ internal object ChatPriorityPolicy {
     }
 
     /** 头部大字：0 显示“默认”，其余显示数字。 */
-    fun levelLabel(level: Int): String = if (effectiveLevel(level) == 0) "默认" else effectiveLevel(level).toString()
+    fun levelLabel(level: Int): String =
+        if (effectiveLevel(level) == 0) "默认" else effectiveLevel(level).toString()
 
     /** 保存后的提示文案。 */
     fun savedToast(level: Int): String {
