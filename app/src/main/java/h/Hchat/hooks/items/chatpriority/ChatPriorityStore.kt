@@ -2,62 +2,79 @@ package h.Hchat.hooks.items.chatpriority
 
 import android.content.Context
 import h.Hchat.preferences.ConfigStore
-import org.json.JSONArray
+import org.json.JSONObject
 
 /**
- * 「优先级」的本地配置：一个有序的会话用户名列表。
+ * 「优先级」的本地配置：wxid → 1~10 的整数，数值越小越靠前。
  *
- * 顺序即优先级：越靠前越优先。只存在模块自己的偏好里，**不写微信数据库、
- * 不改原生置顶 flag、不同步服务器**，所以关闭功能或撤销后会话会回到原生顺序。
+ * - **0 表示未设置**：写入 0 时直接从配置里移除该 wxid，会话立刻回到微信原生位置；
+ * - 只存模块自己的偏好，不写微信数据库、不改原生置顶 flag、不同步服务器；
+ * - 总数上限 30，超过时返回 [SetResult.MAX_REACHED]，由界面提示。
  */
 internal class ChatPriorityStore(context: Context) {
     private val prefs = ConfigStore(context).getFeaturePrefs(ChatPriorityFeature.ID)
 
-    fun usernames(): List<String> {
-        val raw = prefs.getString(KEY_LIST, "").orEmpty()
-        if (raw.isBlank()) return emptyList()
+    enum class SetResult { OK, REMOVED, UNCHANGED, MAX_REACHED, FAILED }
+
+    fun levels(): Map<String, Int> {
+        val raw = prefs.getString(KEY_MAP, "").orEmpty()
+        if (raw.isBlank()) return emptyMap()
         return runCatching {
-            val array = JSONArray(raw)
-            buildList {
-                for (index in 0 until array.length()) {
-                    val value = array.optString(index, "")
-                    if (value.isNotBlank() && value !in this) add(value)
+            val json = JSONObject(raw)
+            buildMap {
+                json.keys().forEach { username ->
+                    val level = json.optInt(username, 0)
+                    if (username.isNotBlank() && level in MIN_LEVEL..MAX_LEVEL) {
+                        put(username, level)
+                    }
                 }
             }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyMap())
     }
 
-    fun save(usernames: List<String>): Boolean {
-        val cleaned = usernames.asSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .take(MAX_ENTRIES)
-            .toList()
-        val encoded = JSONArray(cleaned).toString()
-        return runCatching { prefs.edit().putString(KEY_LIST, encoded).commit() }.getOrDefault(false)
+    fun levelOf(username: String): Int = levels()[username] ?: 0
+
+    fun count(): Int = levels().size
+
+    /**
+     * 设置某个会话的优先级：0 或越界值都视为“恢复默认”（移除配置）。
+     * 新增条目受 [MAX_ENTRIES] 限制，修改已有条目不受限制。
+     */
+    fun setLevel(username: String, level: Int): SetResult {
+        val talker = username.trim()
+        if (talker.isEmpty()) return SetResult.FAILED
+        val current = levels().toMutableMap()
+        val existed = current.containsKey(talker)
+        val target = if (level in MIN_LEVEL..MAX_LEVEL) level else 0
+        return when {
+            target == 0 && !existed -> SetResult.UNCHANGED
+            target == 0 -> save(current.apply { remove(talker) })?.let {
+                if (it) SetResult.REMOVED else SetResult.FAILED
+            } ?: SetResult.FAILED
+            !existed && current.size >= MAX_ENTRIES -> SetResult.MAX_REACHED
+            current[talker] == target -> SetResult.UNCHANGED
+            else -> {
+                current[talker] = target
+                save(current)?.let { if (it) SetResult.OK else SetResult.FAILED } ?: SetResult.FAILED
+            }
+        }
     }
 
-    fun add(username: String): Boolean = save(usernames() + username)
-
-    fun remove(username: String): Boolean = save(usernames() - username)
-
-    fun move(username: String, delta: Int): Boolean {
-        val current = usernames().toMutableList()
-        val from = current.indexOf(username)
-        if (from < 0) return false
-        val to = (from + delta).coerceIn(0, current.size - 1)
-        if (to == from) return false
-        current.removeAt(from)
-        current.add(to, username)
-        return save(current)
+    fun remove(username: String): Boolean {
+        val current = levels().toMutableMap()
+        if (current.remove(username.trim()) == null) return false
+        return save(current) == true
     }
 
-    fun levels(): Map<String, Int> = usernames().withIndex().associate { (index, name) -> name to index }
+    private fun save(levels: Map<String, Int>): Boolean? {
+        val json = JSONObject()
+        levels.entries.sortedBy { it.key }.forEach { (username, level) -> json.put(username, level) }
+        return runCatching { prefs.edit().putString(KEY_MAP, json.toString()).commit() }.getOrNull()
+    }
 
     fun observe(onChanged: () -> Unit): android.content.SharedPreferences.OnSharedPreferenceChangeListener {
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == KEY_LIST) onChanged()
+            if (key == KEY_MAP) onChanged()
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
         return listener
@@ -68,8 +85,9 @@ internal class ChatPriorityStore(context: Context) {
     }
 
     companion object {
-        const val KEY_LIST = "priority_list"
-        /** 上限只是防止异常配置把 SQL/内存拖垮，正常使用远小于此。 */
-        const val MAX_ENTRIES = 200
+        const val KEY_MAP = "priority_map"
+        const val MIN_LEVEL = 1
+        const val MAX_LEVEL = 10
+        const val MAX_ENTRIES = 30
     }
 }

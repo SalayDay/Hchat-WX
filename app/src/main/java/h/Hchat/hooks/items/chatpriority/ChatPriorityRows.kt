@@ -30,8 +30,12 @@ internal class ChatPriorityRows(
 ) {
     private val prefs = DexMethodCache.prefs(context.hostContext(), CACHE_PREFS)
     private val entityCache = ConcurrentHashMap<Class<*>, RowShape>()
+    /** 按 username 的查询结果缓存（含“查不到”的负缓存），避免滑动/频繁刷新重复查库。 */
+    private val conversationCache = ConcurrentHashMap<String, CacheEntry>()
     @Volatile private var storageAccess: StorageAccess? = null
     @Volatile private var storageLogged = false
+
+    private data class CacheEntry(val entity: Any?, val at: Long)
 
     /** 行的结构：会话字段、联系人字段、以及生成行对象的转换方法。 */
     private data class RowShape(
@@ -44,15 +48,29 @@ internal class ChatPriorityRows(
 
     /**
      * 按 username 取原生会话实体；查不到返回 null。
-     * 首次调用会用 DexKit 定位，之后按 runtimeKey 缓存。
+     *
+     * 结果按 username 做内存缓存（默认 60 秒）：一次滑动会多次重建同一页，
+     * 没有缓存就会反复查库，直接把首页拖卡。负缓存（查不到）也一起缓存，
+     * 避免反复为一个已删除的会话查库。
      */
     fun nativeConversation(row: Any?, username: String): Any? {
+        val now = System.currentTimeMillis()
+        conversationCache[username]?.let { cached ->
+            if (now - cached.at <= CACHE_TTL_MS) return cached.entity
+        }
         val shape = row?.let { shapeOf(it.javaClass, null) }
         val entityField = shape?.conversationField
         val access = storageAccess(entityField?.type) ?: return null
-        return runCatching {
+        val entity = runCatching {
             KavaReflector.invokeOrThrow(access.query, access.storage, username)
         }.onFailure { logOnce("查询会话失败 $username", it) }.getOrNull()
+        conversationCache[username] = CacheEntry(entity, now)
+        return entity
+    }
+
+    /** 配置变化时清掉缓存，保证新设置的会话能被重新查到。 */
+    fun clearConversationCache() {
+        conversationCache.clear()
     }
 
     /** 连数据库记录都没有时的兜底：新造一个只填 username 的空会话实体。 */
@@ -214,5 +232,7 @@ internal class ChatPriorityRows(
         const val CACHE_STORAGE_QUERY = "conversation_query_v1"
         const val QUERY_ANCHOR = "get null with username:"
         const val STORAGE_PACKAGE = "com.tencent.mm.storage."
+        /** 会话查询结果缓存时长：一分钟内滑动/刷新不再查库。 */
+        const val CACHE_TTL_MS = 60_000L
     }
 }

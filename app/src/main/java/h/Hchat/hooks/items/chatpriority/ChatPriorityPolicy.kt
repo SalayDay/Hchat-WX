@@ -3,41 +3,64 @@ package h.Hchat.hooks.items.chatpriority
 /**
  * 「优先级」的纯排序规则，便于 JVM 回归。
  *
- * 只对**当前已加载的那一页**会话做稳定重排：
- * 1. 设置了优先级的会话按配置顺序排在最前（配置顺序即优先级）；
- * 2. 其余会话保持微信原生顺序（原生置顶仍然在最前面，因为它在原始顺序里本来就靠前）。
- *
- * 不参与 SQL 排序，因此不会影响微信的游标分页；也不写数据库。
+ * 规则（与产品约定一致）：
+ * 1. 1~10 为有效优先级，**数值越小越靠前**：1 在最顶，然后 2、3 … 10；
+ * 2. 未设置（0）排在所有 1~10 之后，且保持微信原生顺序（原生置顶仍在自己那一段的最前）；
+ * 3. 同级之间按**微信原生最新消息时间倒序**，时间相同再按原始位置，保证排序稳定；
+ * 4. 有效优先会话永远压制微信原生置顶与普通会话。
  */
 internal object ChatPriorityPolicy {
+    /** 一行会话的最小信息：用户名 + 原生会话时间（毫秒）。 */
+    data class Row(val username: String, val time: Long)
+
+    /** 把任意配置值收敛成 0（未设置）或 1~10。 */
+    fun effectiveLevel(level: Int?): Int =
+        if (level != null && level in ChatPriorityStore.MIN_LEVEL..ChatPriorityStore.MAX_LEVEL) level else 0
 
     /**
      * 返回重排后的下标顺序。
      *
-     * @param usernames 当前页按原生顺序排列的会话用户名（未知可传空串）
-     * @param priority  优先级配置：用户名 → 等级，越小越优先
+     * @param rows   当前页按原生顺序排列的行
+     * @param levels 配置：wxid → 1~10
      */
-    fun order(usernames: List<String>, priority: Map<String, Int>): List<Int> {
-        if (usernames.isEmpty() || priority.isEmpty()) return usernames.indices.toList()
-        val prioritized = ArrayList<IndexedValue<String>>()
-        val others = ArrayList<IndexedValue<String>>()
-        usernames.forEachIndexed { index, name ->
-            val entry = IndexedValue(index, name)
-            if (name.isNotBlank() && priority.containsKey(name)) prioritized.add(entry) else others.add(entry)
+    fun order(rows: List<Row>, levels: Map<String, Int>): List<Int> {
+        if (rows.isEmpty()) return emptyList()
+        if (levels.isEmpty()) return rows.indices.toList()
+        val prioritized = ArrayList<Int>()
+        val others = ArrayList<Int>()
+        rows.forEachIndexed { index, row ->
+            if (effectiveLevel(levels[row.username]) > 0 && row.username.isNotBlank()) {
+                prioritized += index
+            } else {
+                others += index
+            }
         }
-        if (prioritized.isEmpty()) return usernames.indices.toList()
-        // 只有配置里出现、且在当前页命中的会话才提前；配置顺序优先，其次保持页内相对顺序。
+        if (prioritized.isEmpty()) return rows.indices.toList()
         prioritized.sortWith(
-            compareBy<IndexedValue<String>> { priority[it.value] ?: Int.MAX_VALUE }
-                .thenBy { it.index }
+            compareBy<Int> { effectiveLevel(levels[rows[it].username]) }
+                .thenByDescending { rows[it].time }
+                .thenBy { it }
         )
-        return (prioritized + others).map { it.index }
+        return prioritized + others
     }
 
-    /** 会话是否在优先级配置里；界面和诊断共用。 */
-    fun isPrioritized(username: String?, priority: Map<String, Int>): Boolean =
-        !username.isNullOrBlank() && priority.containsKey(username)
+    /** 长按菜单文案：未设置时是“设置优先级”，已设置时带上当前值。 */
+    fun menuTitle(currentLevel: Int): String {
+        val level = effectiveLevel(currentLevel)
+        return if (level == 0) "设置优先级" else "设置优先级 (当前: $level)"
+    }
 
-    /** 长按菜单里显示的动作文案：已设置就显示取消，否则显示设为优先。 */
-    fun menuTitle(prioritized: Boolean): String = if (prioritized) "取消优先" else "设为优先"
+    /** 头部大字：0 显示“默认”，其余显示数字。 */
+    fun levelLabel(level: Int): String = if (effectiveLevel(level) == 0) "默认" else effectiveLevel(level).toString()
+
+    /** 保存后的提示文案。 */
+    fun savedToast(level: Int): String {
+        val value = effectiveLevel(level)
+        return when {
+            value == 0 -> "已恢复默认排序"
+            value == 1 -> "优先级已设为 1（最高）"
+            value == ChatPriorityStore.MAX_LEVEL -> "优先级已设为 10（最低）"
+            else -> "优先级已设为 $value"
+        }
+    }
 }

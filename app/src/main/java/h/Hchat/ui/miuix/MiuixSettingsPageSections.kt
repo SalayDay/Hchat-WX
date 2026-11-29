@@ -13166,47 +13166,15 @@ internal fun ChatPriorityMiuixPage(
     provider: FeatureSettingsProvider,
     onBack: () -> Unit
 ) {
-    val sp = remember(context) {
-        h.Hchat.preferences.ConfigStore(context).getFeaturePrefs(ChatPriorityFeature.ID)
-    }
     val store = remember(context) { h.Hchat.hooks.items.chatpriority.ChatPriorityStore(context) }
-    var enabled by remember {
-        mutableStateOf(
-            sp.getBoolean(ChatPriorityFeature.KEY_ENABLED, ChatPriorityFeature.DEFAULT_ENABLED)
-        )
-    }
-    var entries by remember { mutableStateOf(store.usernames()) }
-    var recent by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
+    fun loadEntries() = store.levels().entries.sortedWith(compareBy({ it.value }, { it.key }))
+    var entries by remember { mutableStateOf(loadEntries()) }
     val listState = rememberLazyListState()
     val scrollBehavior = MiuixScrollBehavior()
 
-    fun reloadEntries() {
-        entries = store.usernames()
-    }
-
-    fun title(username: String): String = recent.firstOrNull { it.first == username }?.second
-        ?: runCatching { WeChatApis.conversations()?.getConversationTitle(username) }
-            .getOrNull()?.takeIf { it.isNotBlank() }
-        ?: username
-
-    LaunchedEffect(Unit) {
-        entries = store.usernames()
-        recent = withContext(Dispatchers.IO) {
-            val conversations = runCatching {
-                WeChatApis.conversations()?.getRecentConversations(60).orEmpty()
-            }.getOrDefault(emptyList())
-            conversations.mapNotNull { conversation ->
-                val username = conversation.username
-                if (username.isBlank()) return@mapNotNull null
-                val label = runCatching {
-                    WeChatApis.conversations()?.getConversationTitle(username)
-                }.getOrNull()?.takeIf { it.isNotBlank() } ?: username
-                username to label
-            }
-        }
-        loading = false
-    }
+    fun title(username: String): String = runCatching {
+        WeChatApis.contacts()?.getDisplayName(username)
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: username
 
     PageScaffold(
         title = "优先级",
@@ -13222,97 +13190,44 @@ internal fun ChatPriorityMiuixPage(
                 bottom = padding.calculateBottomPadding() + 84.dp
             )
         ) {
-            item { SmallTitle(text = "开关") }
+            item { SmallTitle(text = "怎么设置") }
             item {
                 SettingsCard {
-                    SwitchRow(
-                        checked = enabled,
-                        title = "启用聊天优先级",
-                        summary = if (enabled) {
-                            "已设置 ${entries.size} 个会话；越靠前越优先"
-                        } else {
-                            "关闭后恢复微信原生顺序，配置保留"
-                        }
-                    ) { checked ->
-                        if (sp.edit().putBoolean(ChatPriorityFeature.KEY_ENABLED, checked).commit()) {
-                            enabled = checked
-                        } else {
-                            Toast.makeText(context, "保存设置失败", Toast.LENGTH_SHORT).show()
-                        }
-                    }
+                    Text(
+                        text = "在首页长按会话 → 设置优先级，用快捷档位或滑块选 1~10。" +
+                            "数值越小越靠前（1 最高），同级按最新消息时间倒序；" +
+                            "设为 0（默认）立即恢复微信原生排序。最多 30 个优先会话。",
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
+                    )
                 }
             }
-            item { SmallTitle(text = "已设置（越靠前越优先）") }
+            item { SmallTitle(text = "已设置（${entries.size}/${h.Hchat.hooks.items.chatpriority.ChatPriorityStore.MAX_ENTRIES}）") }
             item {
                 SettingsCard {
                     if (entries.isEmpty()) {
                         Text(
-                            text = "还没有设置优先级。在下方“最近的会话”里点一下即可加入。",
+                            text = "还没有设置优先级的会话。",
                             style = MiuixTheme.textStyles.footnote1,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)
                         )
                     } else {
-                        entries.forEachIndexed { index, username ->
+                        entries.forEachIndexed { index, entry ->
                             ActionRow(
-                                "第 ${index + 1} 位 · ${title(username)}",
-                                "点击移除；如需调整顺序，移除后重新加入"
+                                "优先级 ${entry.value} · ${title(entry.key)}",
+                                "点击恢复默认排序"
                             ) {
-                                if (store.remove(username)) {
-                                    reloadEntries()
-                                    Toast.makeText(context, "已移除", Toast.LENGTH_SHORT).show()
+                                if (store.remove(entry.key)) {
+                                    entries = loadEntries()
                                 } else {
-                                    Toast.makeText(context, "移除失败", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "恢复默认失败", Toast.LENGTH_SHORT).show()
                                 }
                             }
                             if (index < entries.lastIndex) InsetDivider()
                         }
                     }
-                }
-            }
-            item { SmallTitle(text = "最近的会话") }
-            item {
-                SettingsCard {
-                    val candidates = recent.filter { candidate -> entries.none { it == candidate.first } }
-                    when {
-                        loading -> Text(
-                            text = "正在读取最近会话…",
-                            style = MiuixTheme.textStyles.footnote1,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)
-                        )
-                        candidates.isEmpty() -> Text(
-                            text = "没有可添加的会话（可能已全部加入，或微信尚未就绪）。",
-                            style = MiuixTheme.textStyles.footnote1,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)
-                        )
-                        else -> candidates.take(30).forEachIndexed { index, candidate ->
-                            ActionRow(candidate.second, "点击加入优先级") {
-                                if (store.add(candidate.first)) {
-                                    reloadEntries()
-                                    Toast.makeText(context, "已加入优先级", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(context, "加入失败", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                            if (index < minOf(candidates.size, 30) - 1) InsetDivider()
-                        }
-                    }
-                }
-            }
-            item { SmallTitle(text = "说明") }
-            item {
-                SettingsCard {
-                    Text(
-                        text = "优先级只影响首页会话列表的显示顺序：已设置的会话排在当前页最前面，" +
-                            "其余会话保持微信原生顺序（原生置顶仍然优先于普通会话）。" +
-                            "不会修改微信置顶状态、不写聊天数据库、也不同步到服务器；" +
-                            "关闭开关后立即恢复原生顺序。列表在下次刷新（切回首页或收到新消息）时应用新顺序。",
-                        style = MiuixTheme.textStyles.footnote1,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
-                    )
                 }
             }
         }
