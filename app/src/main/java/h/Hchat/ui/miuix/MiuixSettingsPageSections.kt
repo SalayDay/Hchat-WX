@@ -204,6 +204,7 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import h.Hchat.hooks.api.core.WeChatApis
+import h.Hchat.hooks.items.chatpriority.ChatPriorityFeature
 import h.Hchat.hooks.api.media.WeChatFavoriteItem
 import h.Hchat.hooks.api.message.WeChatMessageObserveApi
 import h.Hchat.hooks.api.model.ContactLabelBean
@@ -13144,6 +13145,170 @@ internal fun CrashReportMiuixPage(
                             "导出后可直接分享该文件，不需要存储权限。" +
                             "「复制日志」保留完整缓冲；内容过长或发送被截断时，使用「复制最近日志」。" +
                             "复制与导出内容均附当前模块版本，摘录不代表完整历史，也不会清空日志。",
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 「优先级」设置页：把需要的会话加入列表，越靠前越优先。
+ *
+ * 只写模块自己的偏好；列表重排发生在首页分页结果的内存里，不改微信置顶与数据库。
+ */
+@Composable
+internal fun ChatPriorityMiuixPage(
+    context: Context,
+    provider: FeatureSettingsProvider,
+    onBack: () -> Unit
+) {
+    val sp = remember(context) {
+        h.Hchat.preferences.ConfigStore(context).getFeaturePrefs(ChatPriorityFeature.ID)
+    }
+    val store = remember(context) { h.Hchat.hooks.items.chatpriority.ChatPriorityStore(context) }
+    var enabled by remember {
+        mutableStateOf(
+            sp.getBoolean(ChatPriorityFeature.KEY_ENABLED, ChatPriorityFeature.DEFAULT_ENABLED)
+        )
+    }
+    var entries by remember { mutableStateOf(store.usernames()) }
+    var recent by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    val listState = rememberLazyListState()
+    val scrollBehavior = MiuixScrollBehavior()
+
+    fun reloadEntries() {
+        entries = store.usernames()
+    }
+
+    fun title(username: String): String = recent.firstOrNull { it.first == username }?.second
+        ?: runCatching { WeChatApis.conversations()?.getConversationTitle(username) }
+            .getOrNull()?.takeIf { it.isNotBlank() }
+        ?: username
+
+    LaunchedEffect(Unit) {
+        entries = store.usernames()
+        recent = withContext(Dispatchers.IO) {
+            val conversations = runCatching {
+                WeChatApis.conversations()?.getRecentConversations(60).orEmpty()
+            }.getOrDefault(emptyList())
+            conversations.mapNotNull { conversation ->
+                val username = conversation.username
+                if (username.isBlank()) return@mapNotNull null
+                val label = runCatching {
+                    WeChatApis.conversations()?.getConversationTitle(username)
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: username
+                username to label
+            }
+        }
+        loading = false
+    }
+
+    PageScaffold(
+        title = "优先级",
+        largeTitle = "优先级",
+        scrollBehavior = scrollBehavior,
+        bottomBar = { BottomActionBar("返回", onBack) }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection),
+            state = listState,
+            contentPadding = PaddingValues(
+                top = padding.calculateTopPadding() + 8.dp,
+                bottom = padding.calculateBottomPadding() + 84.dp
+            )
+        ) {
+            item { SmallTitle(text = "开关") }
+            item {
+                SettingsCard {
+                    SwitchRow(
+                        checked = enabled,
+                        title = "启用聊天优先级",
+                        summary = if (enabled) {
+                            "已设置 ${entries.size} 个会话；越靠前越优先"
+                        } else {
+                            "关闭后恢复微信原生顺序，配置保留"
+                        }
+                    ) { checked ->
+                        if (sp.edit().putBoolean(ChatPriorityFeature.KEY_ENABLED, checked).commit()) {
+                            enabled = checked
+                        } else {
+                            Toast.makeText(context, "保存设置失败", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            item { SmallTitle(text = "已设置（越靠前越优先）") }
+            item {
+                SettingsCard {
+                    if (entries.isEmpty()) {
+                        Text(
+                            text = "还没有设置优先级。在下方“最近的会话”里点一下即可加入。",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)
+                        )
+                    } else {
+                        entries.forEachIndexed { index, username ->
+                            ActionRow(
+                                "第 ${index + 1} 位 · ${title(username)}",
+                                "点击移除；如需调整顺序，移除后重新加入"
+                            ) {
+                                if (store.remove(username)) {
+                                    reloadEntries()
+                                    Toast.makeText(context, "已移除", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "移除失败", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            if (index < entries.lastIndex) InsetDivider()
+                        }
+                    }
+                }
+            }
+            item { SmallTitle(text = "最近的会话") }
+            item {
+                SettingsCard {
+                    val candidates = recent.filter { candidate -> entries.none { it == candidate.first } }
+                    when {
+                        loading -> Text(
+                            text = "正在读取最近会话…",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)
+                        )
+                        candidates.isEmpty() -> Text(
+                            text = "没有可添加的会话（可能已全部加入，或微信尚未就绪）。",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)
+                        )
+                        else -> candidates.take(30).forEachIndexed { index, candidate ->
+                            ActionRow(candidate.second, "点击加入优先级") {
+                                if (store.add(candidate.first)) {
+                                    reloadEntries()
+                                    Toast.makeText(context, "已加入优先级", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "加入失败", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            if (index < minOf(candidates.size, 30) - 1) InsetDivider()
+                        }
+                    }
+                }
+            }
+            item { SmallTitle(text = "说明") }
+            item {
+                SettingsCard {
+                    Text(
+                        text = "优先级只影响首页会话列表的显示顺序：已设置的会话排在当前页最前面，" +
+                            "其余会话保持微信原生顺序（原生置顶仍然优先于普通会话）。" +
+                            "不会修改微信置顶状态、不写聊天数据库、也不同步到服务器；" +
+                            "关闭开关后立即恢复原生顺序。列表在下次刷新（切回首页或收到新消息）时应用新顺序。",
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)

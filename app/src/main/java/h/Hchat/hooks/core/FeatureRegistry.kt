@@ -16,6 +16,7 @@ import h.Hchat.hooks.items.callmedialimit.CallRingtoneBlockFeature
 import h.Hchat.hooks.items.bottombar.BottomBarAutoHideFeature
 import h.Hchat.hooks.items.bottombarstyle.BottomBarStyleFeature
 import h.Hchat.hooks.items.chatanimation.ChatMessageEnterAnimationFeature
+import h.Hchat.hooks.items.chatpriority.ChatPriorityFeature
 import h.Hchat.hooks.items.menustyle.MenuStyleFeature
 import h.Hchat.hooks.items.purify.ChatPurifyFeature
 import h.Hchat.hooks.items.chattime.ChatTimeStyleFeature
@@ -174,6 +175,7 @@ object FeatureRegistry {
             .register(ChatMessageEnterAnimationFeature())
             .register(BottomBarAutoHideFeature())
             .register(BottomBarStyleFeature())
+            .register(ChatPriorityFeature())
             .register(ChatPurifyFeature())
             .register(MenuStyleFeature())
             .register(GlobalBackgroundFeature())

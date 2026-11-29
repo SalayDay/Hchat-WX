@@ -246,6 +246,7 @@ import h.Hchat.hooks.items.menustyle.MenuStyleFeature
 import h.Hchat.hooks.items.purify.ChatPurifyFeature
 import h.Hchat.hooks.items.bottombar.BottomBarAutoHideSettings
 import h.Hchat.hooks.items.chatanimation.ChatMessageEnterAnimationFeature
+import h.Hchat.hooks.items.chatpriority.ChatPriorityFeature
 import h.Hchat.hooks.items.chatanimation.ChatMessageEnterAnimationSettings
 import h.Hchat.hooks.items.chattime.ChatTimeStyleFeature
 import h.Hchat.hooks.items.chattime.ChatTimeStyleSettings
@@ -3327,7 +3328,8 @@ internal fun practicalFeatureGroups(
                 AddEmojiFeature.ID,
                 EmojiCollectionLimitFeature.ID,
                 CallMediaLimitFeature.ID,
-                CallRingtoneBlockFeature.ID
+                CallRingtoneBlockFeature.ID,
+                ChatPriorityFeature.ID
             )
         ),
         FeatureGroupEntry(
@@ -4171,6 +4173,7 @@ internal fun featureSubSearchTerms(featureId: String): List<String> {
         ChatImmersionFeature.ID -> listOf("沉浸式", "聊天透明", "顶栏透明", "输入栏透明", "一体化")
         BottomBarStyleFeature.ID -> listOf("底栏动效", "果冻", "红点呼吸", "红点颜色", "底栏红点")
         ChatPurifyFeature.ID -> listOf("净化", "隐藏分割线", "系统提示", "灰字", "拍一拍")
+        ChatPriorityFeature.ID -> listOf("优先级", "优先", "会话排序", "排前面", "置顶排序")
         MenuStyleFeature.ID -> listOf("菜单美化", "长按菜单", "磨砂卡片", "圆角菜单")
         MessageBubbleFeature.ID -> listOf("消息气泡", "聊天气泡", "自定义气泡", "左侧气泡", "右侧气泡", "红包气泡", "转账气泡", "系统消息气泡", "浅色模式", "深色模式", "NinePatch", "九宫格")
         MessageTextColorFeature.ID -> listOf("消息文本颜色", "文字颜色", "聊天气泡文字", "取色器", "浅色模式", "深色模式")
@@ -5103,6 +5106,7 @@ internal fun FeatureSettingsPage(
         FinderMediaDownloadFeature.ID -> FinderMediaDownloadMiuixPage(context, provider, onBack)
         ProtobufPacketFeature.ID -> ProtobufPacketMiuixPage(context, provider, onBack)
         CrashReportSettingsProvider.ID -> CrashReportMiuixPage(context, provider, onBack)
+        ChatPriorityFeature.ID -> ChatPriorityMiuixPage(context, provider, onBack)
         StatusTextLimitFeature.ID -> StatusTextLimitMiuixPage(context, provider, onBack)
         ScriptPluginFeature.ID -> ScriptPluginMiuixPage(
             context,
