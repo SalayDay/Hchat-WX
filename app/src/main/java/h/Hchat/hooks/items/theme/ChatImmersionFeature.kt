@@ -1,10 +1,15 @@
 package h.Hchat.hooks.items.theme
 
 import android.app.Activity
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.Window
 import io.github.libxposed.api.XposedInterface
 import h.Hchat.event.Events
 import h.Hchat.hooks.core.BaseFeature
@@ -113,6 +118,9 @@ private class ChatImmersionRuntime(
     private val reapplyScheduled =
         Collections.synchronizedMap(WeakHashMap<View, AtomicBoolean>())
     private val logged = Collections.synchronizedSet(HashSet<String>())
+    /** 原状态栏颜色 / 原图标亮色标记，关闭功能时逐项还原。 */
+    private val originalStatusBarColors = Collections.synchronizedMap(WeakHashMap<Activity, Int>())
+    private val originalLightStatusBar = Collections.synchronizedMap(WeakHashMap<Activity, Boolean>())
     private var installed = false
 
     fun install(): Boolean {
@@ -170,6 +178,8 @@ private class ChatImmersionRuntime(
         originalAlphas.clear()
         layoutListeners.clear()
         reapplyScheduled.clear()
+        synchronized(originalStatusBarColors) { originalStatusBarColors.clear() }
+        synchronized(originalLightStatusBar) { originalLightStatusBar.clear() }
     }
 
     private fun enabled(): Boolean =
@@ -196,6 +206,11 @@ private class ChatImmersionRuntime(
         if (activity.isFinishing) return
         val immersivePage = globalBackgroundActive()
         val hits = clearBars(activity, decor)
+        // 真正的沉浸：状态栏与页面同色、标题栏加同色渐变遮罩，标题文字始终有底色，
+        // 不是把栏清成透明让文字直接压在内容上。
+        val pageColor = pageBackgroundColor(activity, decor)
+        applyTitleScrim(activity, decor, pageColor)
+        applyStatusBar(activity, pageColor)
         if (immersivePage) {
             hideChatWallpapers(activity, decor)
             ThemeViewSurfaces.clearOpaqueBackdrops(
@@ -208,9 +223,111 @@ private class ChatImmersionRuntime(
         ensureLayoutListener(activity, decor)
         logOnce(
             "聊天沉浸式：${activity.javaClass.simpleName} 命中标题栏/输入面板 " +
-                "${hits.first}/${hits.second} 个；页面背景层=" +
+                "${hits.first}/${hits.second} 个；状态栏与标题栏已按页面底色沉浸" +
+                "（#${Integer.toHexString(pageColor and 0xFFFFFF)}）；页面背景层=" +
                 (if (immersivePage) "已透明（全局背景已开启）" else "保留（全局背景未开启）")
         )
+    }
+
+    /**
+     * 取当前页面的底色，作为状态栏与标题遮罩的颜色。
+     *
+     * 优先按满屏纯色背景识别（微信大多数页面就是一层纯色 root），其次读主题的
+     * `windowBackground`，最后按深色模式回退到微信自己的深浅底色。
+     */
+    private fun pageBackgroundColor(activity: Activity, decor: ViewGroup): Int {
+        var found: Int? = null
+        val screenHeight = activity.resources.displayMetrics.heightPixels
+        traverse(decor) { view ->
+            if (found != null || view.width <= 0 || view.height <= 0) return@traverse
+            if (view.height < screenHeight * 0.6f) return@traverse
+            val color = (view.background as? ColorDrawable)?.color ?: return@traverse
+            if (Color.alpha(color) < 0xF0) return@traverse
+            found = color
+        }
+        found?.let { return it }
+        val themed = runCatching {
+            val typed = activity.theme.obtainStyledAttributes(intArrayOf(android.R.attr.windowBackground))
+            val drawable = typed.getDrawable(0)
+            typed.recycle()
+            (drawable as? ColorDrawable)?.color
+        }.getOrNull()
+        themed?.let { if (Color.alpha(it) >= 0xF0) return it }
+        val night = (activity.resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        return if (night) DARK_PAGE else LIGHT_PAGE
+    }
+
+    /**
+     * 给标题栏容器加一层「页面底色 → 透明」的竖向渐变。
+     *
+     * 上层保持不透明，保证状态栏区域与标题文字有稳定底色；向下渐隐，聊天内容再
+     * 从底下透出来，形成滚动沉浸感，而不是整条透明导致标题突兀。
+     */
+    private fun applyTitleScrim(activity: Activity, decor: ViewGroup, pageColor: Int) {
+        val screenHeight = activity.resources.displayMetrics.heightPixels
+        if (screenHeight <= 0) return
+        val location = IntArray(2)
+        traverse(decor) { view ->
+            if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return@traverse
+            view.getLocationOnScreen(location)
+            val top = location[1]
+            val bottom = top + view.height
+            if (ThemeSurfacePolicy.classifyChatBar(view.javaClass.name, top, bottom, screenHeight)
+                != ThemeSurfacePolicy.KIND_TITLE_BAR
+            ) return@traverse
+            val opaque = Color.argb(0xFF, Color.red(pageColor), Color.green(pageColor), Color.blue(pageColor))
+            val fading = Color.argb(0x8C, Color.red(pageColor), Color.green(pageColor), Color.blue(pageColor))
+            val scrim = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(opaque, fading))
+            // 复用同一份 originals：还原时仍然写回微信原始背景。
+            synchronized(originals) {
+                if (!originals.containsKey(view)) originals[view] = view.background
+            }
+            runCatching { view.background = scrim }
+        }
+    }
+
+    /** 状态栏跟页面同色，并按底色深浅切换图标亮暗，避免白底白字。 */
+    private fun applyStatusBar(activity: Activity, pageColor: Int) {
+        val window: Window = activity.window ?: return
+        synchronized(originalStatusBarColors) {
+            if (!originalStatusBarColors.containsKey(activity)) {
+                originalStatusBarColors[activity] = window.statusBarColor
+            }
+        }
+        runCatching { window.statusBarColor = pageColor }
+        val light = isLightColor(pageColor)
+        val decor = window.decorView ?: return
+        val flag = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        val current = decor.systemUiVisibility
+        synchronized(originalLightStatusBar) {
+            if (!originalLightStatusBar.containsKey(activity)) {
+                originalLightStatusBar[activity] = current and flag != 0
+            }
+        }
+        runCatching {
+            decor.systemUiVisibility = if (light) current or flag else current and flag.inv()
+        }
+    }
+
+    private fun restoreStatusBar(activity: Activity) {
+        val window = activity.window ?: return
+        val color = synchronized(originalStatusBarColors) { originalStatusBarColors.remove(activity) }
+        if (color != null) runCatching { window.statusBarColor = color }
+        val light = synchronized(originalLightStatusBar) { originalLightStatusBar.remove(activity) }
+        if (light != null) {
+            val decor = window.decorView ?: return
+            val flag = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            val current = decor.systemUiVisibility
+            runCatching {
+                decor.systemUiVisibility = if (light) current or flag else current and flag.inv()
+            }
+        }
+    }
+
+    private fun isLightColor(color: Int): Boolean {
+        val gray = 0.299 * Color.red(color) + 0.587 * Color.green(color) + 0.114 * Color.blue(color)
+        return gray > 160
     }
 
     /** @return 标题栏 / 输入面板 命中的栏数量。 */
@@ -294,6 +411,7 @@ private class ChatImmersionRuntime(
     }
 
     private fun restore(activity: Activity, decor: ViewGroup) {
+        restoreStatusBar(activity)
         val listener = synchronized(layoutListeners) { layoutListeners.remove(decor)?.get() }
         if (listener != null) {
             runCatching { decor.viewTreeObserver.removeOnGlobalLayoutListener(listener) }
@@ -325,11 +443,17 @@ private class ChatImmersionRuntime(
     private fun logOnce(message: String) {
         if (logged.add(message)) logger(message, null)
     }
+
+    private companion object {
+        /** 微信浅色页面底色（#EDEDED）与深色页面底色（#191919）。 */
+        const val LIGHT_PAGE = 0xFFEDEDED.toInt()
+        const val DARK_PAGE = 0xFF191919.toInt()
+    }
 }
 
 class ChatImmersionSettingsProvider : h.Hchat.ui.SimpleFeatureSettingsProvider(
     ChatImmersionFeature.ID,
     "聊天沉浸式",
-    "聊天标题栏与输入面板透明，和全局背景融为一体",
+    "状态栏与标题栏按页面底色沉浸（渐变过渡），标题文字不再悬空压在内容上",
     h.Hchat.ui.FeatureSettingsProvider.CATEGORY_PRACTICAL
 )
