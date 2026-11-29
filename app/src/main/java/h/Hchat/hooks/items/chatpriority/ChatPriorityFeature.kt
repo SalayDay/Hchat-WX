@@ -322,10 +322,19 @@ private class ChatPriorityRuntime(
 
     private fun refreshHomeImmediately() {
         refreshStages.clear()
+        // 入口必打一条：否则“保存了但没刷新”只能靠猜。
+        HLog.event("[Hchat:ChatPriority] 触发即时刷新：entries=${levels.size}")
         attemptRefresh(0)
     }
 
     private fun attemptRefresh(attempt: Int) {
+        // 整个尝试包在 runCatching 里：Activity 查询等前置步骤一旦抛异常，
+        // 之前会静默消失在 SharedPreferences 回调里，看起来就是“保存了但没刷新”。
+        runCatching { attemptRefreshInner(attempt) }
+            .onFailure { logger("优先级：即时刷新异常（attempt=$attempt）", it) }
+    }
+
+    private fun attemptRefreshInner(attempt: Int) {
         val activity = h.Hchat.hooks.api.core.WeChatApis.currentActivity()?.currentActivity()
         if (activity == null) {
             if (attempt < MAX_REFRESH_ATTEMPTS - 1) {
@@ -358,10 +367,18 @@ private class ChatPriorityRuntime(
                     refreshStageOnce("list-type", "会话列表不可变: ${adapter.javaClass.name}")
                     return@post
                 }
+                if (attempt == 0) {
+                    HLog.event(
+                        "[Hchat:ChatPriority] 已定位首页列表：adapter=${adapter.javaClass.simpleName} 条数=${list.size}"
+                    )
+                }
                 val before = list.size
                 val result = applyOrder(list)
                 if (result == null) {
-                    refreshStageOnce("not-applicable", "没有可应用的优先级配置")
+                    refreshStageOnce(
+                        "not-applicable",
+                        "没有可应用的配置（levels=${levels.size}，列表=${list.size} 条）"
+                    )
                     return@post
                 }
                 if (!result.changed) {
