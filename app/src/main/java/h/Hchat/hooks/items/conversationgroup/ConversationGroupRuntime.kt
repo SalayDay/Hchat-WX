@@ -2693,6 +2693,8 @@ object ConversationGroupRuntime {
             val view = args.getOrNull(1) as? View ?: return outcome
             val activity = findActivity(view.context) ?: return outcome
             if (!ConversationGroupStore.isEnabled(activity)) return outcome
+            // 「首页长按快捷分组」是独立开关，默认关闭：关闭时完全不往长按菜单里塞入口。
+            if (!ConversationGroupStore.isQuickMenuEnabled(activity)) return outcome
             if (!installConversationMenuClickHook(chain.thisObject)) return outcome
             val talker = conversationMenuTalker(chain.thisObject) ?: return outcome
 
@@ -2776,7 +2778,9 @@ object ConversationGroupRuntime {
 
             main.post {
                 val activity = target.activity.get() ?: return@post
-                if (!activity.isFinishing && !activity.isDestroyed) {
+                if (!activity.isFinishing && !activity.isDestroyed &&
+                    ConversationGroupStore.isQuickMenuEnabled(activity)
+                ) {
                     ConversationGroupQuickDialog.show(
                         activity = activity,
                         talker = target.talker,

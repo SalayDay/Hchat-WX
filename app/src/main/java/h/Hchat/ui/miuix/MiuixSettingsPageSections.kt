@@ -4077,6 +4077,7 @@ fun Page(
     onBack: () -> Unit
 ) {
     var enabled by remember { mutableStateOf(ConversationGroupStore.isEnabled(context)) }
+    var quickMenuEnabled by remember { mutableStateOf(ConversationGroupStore.isQuickMenuEnabled(context)) }
     var groups by remember { mutableStateOf(ConversationGroupStore.load(context)) }
     var route by remember { mutableStateOf<ConversationGroupRoute>(ConversationGroupRoute.Main) }
 
@@ -4122,11 +4123,16 @@ fun Page(
             ConversationGroupRoute.Main -> ConversationGroupListPage(
                 title = provider.title(),
                 enabled = enabled,
+                quickMenuEnabled = quickMenuEnabled,
                 groups = groups,
                 onEnabledChange = {
                     enabled = it
                     ConversationGroupStore.setEnabled(context, it)
                     ConversationGroupRuntime.syncAsync(context)
+                },
+                onQuickMenuChange = {
+                    quickMenuEnabled = it
+                    ConversationGroupStore.setQuickMenuEnabled(context, it)
                 },
                 onBack = onBack,
                 onAdd = {
@@ -4272,8 +4278,10 @@ fun Page(
 internal fun ConversationGroupListPage(
     title: String,
     enabled: Boolean,
+    quickMenuEnabled: Boolean,
     groups: List<ConversationGroup>,
     onEnabledChange: (Boolean) -> Unit,
+    onQuickMenuChange: (Boolean) -> Unit,
     onBack: () -> Unit,
     onAdd: () -> Unit,
     onOpenAutomatic: () -> Unit,
@@ -4317,6 +4325,17 @@ internal fun ConversationGroupListPage(
                         title = "聊天分组",
                         summary = if (enabled) "已归拢会话从微信首页隐藏" else "分组配置保留，会话恢复在微信首页显示",
                         onCheckedChange = onEnabledChange
+                    )
+                    InsetDivider()
+                    SwitchRow(
+                        checked = quickMenuEnabled,
+                        title = "首页长按快捷分组",
+                        summary = if (enabled) {
+                            if (quickMenuEnabled) "长按首页会话可直接选择分组" else "长按首页会话不会弹出分组菜单"
+                        } else {
+                            "先开启聊天分组后生效"
+                        },
+                        onCheckedChange = onQuickMenuChange
                     )
                     InsetDivider()
                     ActionRow(

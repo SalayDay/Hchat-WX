@@ -26,6 +26,10 @@ object ConversationGroupStore {
     const val KEY_ENABLE = "enabled"
     const val DEFAULT_ENABLE = false
 
+    /** 首页长按「快捷分组」入口：默认关闭，开了才在会话长按菜单里注入该项。 */
+    const val KEY_QUICK_MENU = "quick_menu_enabled"
+    const val DEFAULT_QUICK_MENU = false
+
     internal const val KEY_DATA = "groups_v1"
     private const val KEY_SCHEMA_VERSION = "schemaVersion"
     private const val KEY_ACCOUNTS = "accounts"
@@ -531,6 +535,21 @@ object ConversationGroupStore {
             .putBoolean(KEY_ENABLE, enabled)
             .commit()
         if (!committed) HLog.e("$TAG 保存启用状态失败")
+    }
+
+    @JvmStatic
+    fun isQuickMenuEnabled(context: Context): Boolean {
+        return HchatStorage.preferences(context, PREFS_NAME)
+            .getBoolean(KEY_QUICK_MENU, DEFAULT_QUICK_MENU)
+    }
+
+    @JvmStatic
+    fun setQuickMenuEnabled(context: Context, enabled: Boolean) {
+        val committed = HchatStorage.preferences(context, PREFS_NAME)
+            .edit()
+            .putBoolean(KEY_QUICK_MENU, enabled)
+            .commit()
+        if (!committed) HLog.e("$TAG 保存长按快捷分组状态失败")
     }
 
     @JvmStatic
