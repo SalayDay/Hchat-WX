@@ -420,6 +420,11 @@ private class ChatPriorityRuntime(
     private fun refreshHomeImmediately(hint: android.app.Activity? = null) {
         refreshStages.clear()
         HLog.event("[Hchat:ChatPriority] 触发即时刷新：entries=${levels.size} hint=${hint?.javaClass?.simpleName}")
+        // 没有配置时首页应保持原生顺序；此时不需要动列表，也不该打“顺序已正确”的假结论。
+        if (levels.isEmpty()) {
+            HLog.event("[Hchat:ChatPriority] 当前没有优先会话，跳过重排（保持微信原生顺序）")
+            return
+        }
         attemptRefresh(hint, 0)
     }
 
@@ -499,6 +504,7 @@ private class ChatPriorityRuntime(
             java.util.IdentityHashMap<android.view.View, Boolean>()
         )
         root?.let { queue.addLast(it) }
+        val candidates = ArrayList<HomeRowsBinding>()
         while (queue.isNotEmpty()) {
             val view = queue.removeFirst()
             if (!seenViews.add(view)) continue
@@ -506,13 +512,35 @@ private class ChatPriorityRuntime(
             val isListView = view is android.widget.ListView
             if (isRecycler || isListView) {
                 val adapter = runCatching { KavaReflector.invokeMethod(view, "getAdapter") }.getOrNull()
-                if (adapter != null) findRowsList(view, adapter)?.let { return it }
+                if (adapter != null) findRowsList(view, adapter)?.let { candidates += it }
             }
             if (view is android.view.ViewGroup) {
                 for (index in 0 until view.childCount) queue.addLast(view.getChildAt(index))
             }
         }
-        return null
+        if (candidates.isEmpty()) return null
+        // 会话行最多者才是首页列表；页面上还有分组条、横滑 tab 等其它 RecyclerView。
+        val best = candidates.maxByOrNull { binding ->
+            val rows = binding.list.count { rows.username(it) != null }
+            val named = if (binding.widget.javaClass.name.contains("Conversation")) 1_000_000 else 0
+            named + rows
+        } ?: return null
+        val bestRows = best.list.count { rows.username(it) != null }
+        if (bestRows == 0) {
+            refreshStageOnce(
+                "empty-home-list",
+                "候选列表都没有会话行（候选 ${candidates.size} 个，最大 ${best.list.size} 条）"
+            )
+            return null
+        }
+        if (refreshStages.add("home-list-found")) {
+            HLog.event(
+                "[Hchat:ChatPriority] 首页列表定位：${best.widget.javaClass.simpleName} " +
+                    "adapter=${best.adapter.javaClass.simpleName} 会话行=$bestRows/${best.list.size} " +
+                    "候选=${candidates.size}"
+            )
+        }
+        return best
     }
 
     private data class ObjectNode(val value: Any, val depth: Int)
