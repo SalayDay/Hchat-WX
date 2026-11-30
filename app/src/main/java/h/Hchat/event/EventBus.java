@@ -24,6 +24,15 @@ public final class EventBus {
     /** 单个 handler 超过该耗时即记录，说明它可能拖慢微信的消息线程。 */
     private static final long SLOW_HANDLER_MS = 16L;
 
+    /** 异步派发线程：单线程保序，避免与订阅者产生并发问题。 */
+    private static final java.util.concurrent.ExecutorService ASYNC_EXECUTOR =
+            java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "Hchat-EventBus");
+                thread.setDaemon(true);
+                thread.setPriority(Thread.NORM_PRIORITY);
+                return thread;
+            });
+
     private EventBus() {}
 
     public static EventBus get() {
@@ -41,9 +50,32 @@ public final class EventBus {
         }
         List<HandlerEntry<?>> entries = handlers.get(eventClass);
         if (entries == null || entries.isEmpty()) return;
+        if (isAsyncEvent(eventClass)) {
+            // DexReady 的订阅者会各自做 DexKit 定位/预加载，实测单个 handler 可占 200ms+。
+            // 它在启动期由后台线程投递，同步执行会直接拖慢启动与消息接收，因此改为异步。
+            final List<HandlerEntry<?>> snapshot = new java.util.ArrayList<>(entries);
+            final E payload = event;
+            boolean submitted;
+            try {
+                ASYNC_EXECUTOR.execute(() -> {
+                    for (HandlerEntry<?> entry : snapshot) {
+                        dispatch(payload, entry.handler);
+                    }
+                });
+                submitted = true;
+            } catch (Throwable ignored) {
+                submitted = false;
+            }
+            if (submitted) return;
+        }
         for (HandlerEntry<?> entry : entries) {
             dispatch(event, entry.handler);
         }
+    }
+
+    /** 需要异步派发的事件类型（启动期重活）。 */
+    private boolean isAsyncEvent(Class<?> eventType) {
+        return eventType == Events.DexReady.class;
     }
 
     // ============ 订阅 ============
@@ -167,9 +199,35 @@ public final class EventBus {
                     detail.append(interfaces[i].getSimpleName());
                 }
             }
+            // R8 会把多个 lambda 合并成一个类，接口信息不足以定位。lambda 一定捕获了
+            // 它的持有者（外层的 Feature/Runtime 对象），把捕获字段的类型打出来即可确认归属。
+            detail.append(" owner=").append(describeCapturedOwner(handler));
             h.Hchat.utils.HLog.e(TAG + detail);
         } catch (Throwable ignored) {
             // 诊断不得影响事件派发。
+        }
+    }
+
+    /** 读取 lambda 捕获字段，拼出“持有者类型”摘要；读不到时返回 "-"。 */
+    private String describeCapturedOwner(Object handler) {
+        try {
+            Class<?> clazz = handler.getClass();
+            java.lang.reflect.Field[] fields = clazz.getDeclaredFields();
+            if (fields == null || fields.length == 0) return "-";
+            StringBuilder owners = new StringBuilder();
+            int used = 0;
+            for (java.lang.reflect.Field field : fields) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+                if (used >= 3) break;
+                Class<?> type = field.getType();
+                if (type.isPrimitive() || type == String.class) continue;
+                if (used > 0) owners.append(',');
+                owners.append(type.getSimpleName());
+                used++;
+            }
+            return used == 0 ? "-" : owners.toString();
+        } catch (Throwable ignored) {
+            return "-";
         }
     }
 

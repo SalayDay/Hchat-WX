@@ -197,6 +197,9 @@ private class PinnedBarPillRuntime(
             restoreAll()
             return
         }
+        // 底栏刚挂上还没测量（height=0）时算出的上浮偏移是错的，会顶到屏幕底部。
+        // 等下一次布局回调再处理，避免“折叠条跑到最下面”。
+        if (bar.height <= 0) return
         val label = findPinnedLabel(decor, bar) ?: return
         val container = findPillContainer(label, decor)
         stylePill(container, label, bar)
