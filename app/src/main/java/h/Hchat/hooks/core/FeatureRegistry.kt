@@ -17,6 +17,7 @@ import h.Hchat.hooks.items.bottombar.BottomBarAutoHideFeature
 import h.Hchat.hooks.items.bottombarstyle.BottomBarStyleFeature
 import h.Hchat.hooks.items.chatanimation.ChatMessageEnterAnimationFeature
 import h.Hchat.hooks.items.chatpriority.ChatPriorityFeature
+import h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature
 import h.Hchat.hooks.items.menustyle.MenuStyleFeature
 import h.Hchat.hooks.items.purify.ChatPurifyFeature
 import h.Hchat.hooks.items.chattime.ChatTimeStyleFeature
@@ -174,6 +175,7 @@ object FeatureRegistry {
             .register(MessageBubbleFeature())
             .register(ChatMessageEnterAnimationFeature())
             .register(BottomBarAutoHideFeature())
+            .register(PinnedBarPillFeature())
             .register(BottomBarStyleFeature())
             .register(ChatPriorityFeature())
             .register(ChatPurifyFeature())

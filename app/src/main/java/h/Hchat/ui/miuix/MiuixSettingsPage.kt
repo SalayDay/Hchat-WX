@@ -247,6 +247,7 @@ import h.Hchat.hooks.items.purify.ChatPurifyFeature
 import h.Hchat.hooks.items.bottombar.BottomBarAutoHideSettings
 import h.Hchat.hooks.items.chatanimation.ChatMessageEnterAnimationFeature
 import h.Hchat.hooks.items.chatpriority.ChatPriorityFeature
+import h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature
 import h.Hchat.hooks.items.chatanimation.ChatMessageEnterAnimationSettings
 import h.Hchat.hooks.items.chattime.ChatTimeStyleFeature
 import h.Hchat.hooks.items.chattime.ChatTimeStyleSettings
@@ -3406,6 +3407,7 @@ internal fun practicalFeatureGroups(
                 ThemePackFeature.ID,
                 ChatImmersionFeature.ID,
                 BottomBarStyleFeature.ID,
+                PinnedBarPillFeature.ID,
                 ChatPurifyFeature.ID,
                 MenuStyleFeature.ID
             )
@@ -5107,6 +5109,7 @@ internal fun FeatureSettingsPage(
         ProtobufPacketFeature.ID -> ProtobufPacketMiuixPage(context, provider, onBack)
         CrashReportSettingsProvider.ID -> CrashReportMiuixPage(context, provider, onBack)
         ChatPriorityFeature.ID -> ChatPriorityMiuixPage(context, provider, onBack)
+        PinnedBarPillFeature.ID -> PinnedPillMiuixPage(context, provider, onBack)
         StatusTextLimitFeature.ID -> StatusTextLimitMiuixPage(context, provider, onBack)
         ScriptPluginFeature.ID -> ScriptPluginMiuixPage(
             context,

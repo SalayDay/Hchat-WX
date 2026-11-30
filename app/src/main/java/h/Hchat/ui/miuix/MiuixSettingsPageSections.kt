@@ -13234,6 +13234,87 @@ internal fun ChatPriorityMiuixPage(
     }
 }
 
+/**
+ * 「置顶聊天折叠条胶囊化」设置页：只提供一个开关与说明。
+ * 实际改造发生在悬浮底栏开启时的首页。
+ */
+@Composable
+internal fun PinnedPillMiuixPage(
+    context: Context,
+    provider: FeatureSettingsProvider,
+    onBack: () -> Unit
+) {
+    val store = remember(context) { h.Hchat.preferences.ConfigStore(context) }
+    val sp = remember(context) {
+        store.getFeaturePrefs(h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature.ID)
+    }
+    var enabled by remember {
+        mutableStateOf(
+            sp.getBoolean(
+                h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature.KEY_ENABLED,
+                h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature.DEFAULT_ENABLED
+            )
+        )
+    }
+    val listState = rememberLazyListState()
+    val scrollBehavior = MiuixScrollBehavior()
+
+    PageScaffold(
+        title = "置顶折叠条",
+        largeTitle = "置顶折叠条",
+        scrollBehavior = scrollBehavior,
+        bottomBar = { BottomActionBar("返回", onBack) }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection),
+            state = listState,
+            contentPadding = PaddingValues(
+                top = padding.calculateTopPadding() + 8.dp,
+                bottom = padding.calculateBottomPadding() + 84.dp
+            )
+        ) {
+            item { SmallTitle(text = "开关") }
+            item {
+                SettingsCard {
+                    SwitchRow(
+                        checked = enabled,
+                        title = "胶囊化「N个置顶聊天」折叠条",
+                        summary = if (enabled) {
+                            "已开启：居中悬浮小胶囊，位于悬浮底栏正上方"
+                        } else {
+                            "关闭后恢复微信原生全宽黑色条"
+                        }
+                    ) { checked ->
+                        if (sp.edit().putBoolean(
+                                h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature.KEY_ENABLED,
+                                checked
+                            ).commit()
+                        ) {
+                            enabled = checked
+                        } else {
+                            Toast.makeText(context, "保存设置失败", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            item { SmallTitle(text = "说明") }
+            item {
+                SettingsCard {
+                    Text(
+                        text = "仅在开启「悬浮底栏」时生效：折叠条会变成与底栏同风格的半透明全圆角胶囊，" +
+                            "宽度收窄并水平居中，整体上浮到底栏上方 8dp；" +
+                            "开启「悬浮底栏滑动隐藏」时，胶囊会跟随底栏一起收起/弹回。" +
+                            "点击展开/收起置顶聊天的原生行为保持不变。",
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
 private const val LOG_TAIL_LINES = 400
 
 /** 从 Compose 的 Context 链里取当前 Activity；取不到时不退回到全局活动。 */

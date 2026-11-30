@@ -271,6 +271,8 @@ private class BottomBarAutoHideRuntime(
             .translationY(offset)
             .setDuration(SLIDE_DURATION_MS)
             .start()
+        // 让「置顶聊天」胶囊跟着一起收起。
+        h.Hchat.hooks.items.custombottombar.FloatingBarVisibilityBus.notifyChanged(true)
     }
 
     private fun showBar(bar: View) {
@@ -280,6 +282,7 @@ private class BottomBarAutoHideRuntime(
             .translationY(0f)
             .setDuration(SLIDE_DURATION_MS)
             .start()
+        h.Hchat.hooks.items.custombottombar.FloatingBarVisibilityBus.notifyChanged(false)
     }
 
     /** 关闭开关 / 功能销毁时原样还原，不留偏移。 */
@@ -293,6 +296,7 @@ private class BottomBarAutoHideRuntime(
             }
         }
         hidden.clear()
+        h.Hchat.hooks.items.custombottombar.FloatingBarVisibilityBus.notifyChanged(false)
     }
 
     private companion object {
