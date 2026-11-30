@@ -176,15 +176,11 @@ class SelectedMessageModuleSender(
             putExtra("Retr_MsgQuickShare", true)
             putExtra("Select_Conv_User", retransmitTargets.single())
             putExtra("custom_send_text", "")
-            // AppMsg（小程序卡片/公众号文章/引用等）必须走微信自己的转发配置表：
-            // 原生 ao5/s2、viewitems/y 转发 AppMsg 时都不设置 Retr_Msg_Type，
-            // 由 MsgRetransmitUI.onCreate 依据 mt5 配置表按真实消息类型选路径。
-            // 之前统一塞 retrType=2 会让小程序进入文本分支，微信侧直接丢弃。
-            if (isAppMsg(snapshot)) {
-                putExtra("Multi_Retr", true)
-            } else {
-                putExtra("Retr_Msg_Type", payload.retrType)
-            }
+            // 上一版曾试图“不传 Retr_Msg_Type”，但 MsgRetransmitUI 用
+            // getIntExtra("Retr_Msg_Type", -1) 读取，缺省即 -1，会直接落到
+            // “unknown type” 分支并 finish，反而彻底不发。因此必须显式传值。
+            // AppMsg（type=49）用微信原生的 AppMsg 重发类型 20，其余沿用载荷值。
+            putExtra("Retr_Msg_Type", if (isAppMsg(snapshot)) RETR_TYPE_APP_MSG else payload.retrType)
             putExtra("Retr_Msg_Id", payload.msgId)
             putExtra("Retr_MsgTalker", payload.sourceTalker)
             putExtra("Retr_Msg_content", payload.content)
@@ -412,6 +408,17 @@ class SelectedMessageModuleSender(
     companion object {
         const val MSG_RETRANSMIT_UI = "com.tencent.mm.ui.transmit.MsgRetransmitUI"
         const val EXTRA_TOKEN = "hchat_selected_message_send_token"
+
+        /**
+         * 8.0.80 AppMsg 重发类型。
+         *
+         * 原生转发 AppMsg 的入口（`ao5/s2`、`ao5/e1`、`viewitems/y`）都传
+         * `Retr_Msg_Type = 0x14 / 0x25`（20/37），`MsgRetransmitUI` 据此走
+         * AppMsg 的 `E7(r, z)` 发送分支。模块之前用载荷里的 2（文本兜底值），
+         * 小程序卡片会被送进文本分支，微信侧直接丢弃。
+         */
+        const val RETR_TYPE_APP_MSG = 20
+
         private const val SEND_TIMEOUT_MS = 120_000L
         private const val NEXT_MESSAGE_DELAY_MS = 350L
     }
