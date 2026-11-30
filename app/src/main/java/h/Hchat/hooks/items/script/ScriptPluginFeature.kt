@@ -24,6 +24,8 @@ class ScriptPluginFeature : BaseFeature() {
         scheduleDexHooks(context)
         subscribe(Events.DexReady::class.java) {
             scheduleDexHooks(context)
+            // 插件加载会读配置文件、遍历插件目录并在后台线程等待脚本 API 就绪（最长数十秒），
+            // 这里只负责“投递”到它自己的后台线程，不能在事件派发线程上同步等。
             ScriptPluginRuntime.loadEnabledPluginsWhenReady(context.hostContext())
         }
     }

@@ -85,6 +85,10 @@ object AutoReplyRuntime {
     private const val XIAOZHI_MCP_SESSION_TTL_MS = 10 * 60 * 1000L
     private const val XIAOZHI_MCP_RECONNECT_MS = 30_000L
     private const val XIAOZHI_MAX_VOICE_SEGMENTS_BEFORE_MERGE = 3
+    /** 自动回复的去重/计数表入口上限（超出整表清空，过期项本就无效）。 */
+    private const val AUTO_REPLY_STATE_LIMIT = 2048
+    /** 同时保留 AI 上下文的会话数上限；每段上下文是多轮文本，不能无限累积。 */
+    private const val AI_HISTORY_TALKER_LIMIT = 64
     private val OGG_CRC_TABLE = IntArray(256) { index ->
         var value = index shl 24
         repeat(8) {
@@ -514,6 +518,11 @@ object AutoReplyRuntime {
     }
 
     private fun requestAi(talker: String, config: AutoReplyAiConfig, question: String): String {
+        // 每个会话都会持有一段 AI 上下文（system+user+assistant 多轮文本），
+        // 会话多时内存占用可观；超过上限先清掉最老的一批再继续。
+        if (!aiHistories.containsKey(talker) && aiHistories.size >= AI_HISTORY_TALKER_LIMIT) {
+            aiHistories.clear()
+        }
         val history = aiHistories.getOrPut(talker) {
             mutableListOf<AiMessage>().also {
                 if (config.systemPrompt.isNotBlank()) it += AiMessage("system", config.systemPrompt)
@@ -2198,6 +2207,8 @@ object AutoReplyRuntime {
         val key = "${rule.id}|${ctx.talker}|${ctx.sender}"
         val current = replyCounts[key] ?: 0
         if (current >= rule.maxReplyCount) return false
+        // 键里含 talker/sender，长期使用会随“规则×会话×发送者”组合无界增长。
+        if (replyCounts.size >= AUTO_REPLY_STATE_LIMIT) replyCounts.clear()
         replyCounts[key] = current + 1
         return true
     }
@@ -2214,6 +2225,7 @@ object AutoReplyRuntime {
 
     private fun markReplyCooldown(rule: AutoReplyRule, talker: String) {
         if (rule.cooldownSeconds <= 0L) return
+        if (lastReplyTimes.size >= AUTO_REPLY_STATE_LIMIT) lastReplyTimes.clear()
         lastReplyTimes[replyCooldownKey(rule, talker)] = SystemClock.elapsedRealtime()
     }
 

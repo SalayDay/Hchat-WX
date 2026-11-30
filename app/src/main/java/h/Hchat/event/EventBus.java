@@ -139,6 +139,10 @@ public final class EventBus {
     /**
      * 订阅者在消息线程里同步执行，一旦某个 handler 卡住，微信收消息就会被拖慢。
      * 这里只在超过阈值时记录 handler 类名与耗时（10 秒去重），用于定位真实瓶颈。
+     *
+     * 注意：release 走 R8 之后类名是混淆的，单看 simpleName 无法定位（曾出现反查 mapping
+     * 时对不上号的情况）。因此这里同时输出完整类名、父类名和实现的接口；lambda 的接口
+     * 通常是订阅接口本身（如 EventHandler），配合事件类型就能缩小到具体功能。
      */
     private void reportSlowHandler(Class<?> eventType, EventHandler<?> handler, long started) {
         try {
@@ -148,8 +152,22 @@ public final class EventBus {
             Long previous = slowHandlerLogs.get(eventType);
             if (previous != null && now - previous < 10_000L) return;
             slowHandlerLogs.put(eventType, now);
-            h.Hchat.utils.HLog.e(TAG + " 事件处理偏慢: " + eventType.getSimpleName()
-                    + " handler=" + handler.getClass().getSimpleName() + " 耗时=" + elapsed + "ms");
+            StringBuilder detail = new StringBuilder(192);
+            detail.append(" 事件处理偏慢: ").append(eventType.getSimpleName())
+                    .append(" handler=").append(handler.getClass().getSimpleName())
+                    .append(" name=").append(handler.getClass().getName())
+                    .append(" super=").append(handler.getClass().getSuperclass() == null
+                            ? "-" : handler.getClass().getSuperclass().getSimpleName())
+                    .append(" 耗时=").append(elapsed).append("ms");
+            Class<?>[] interfaces = handler.getClass().getInterfaces();
+            if (interfaces != null && interfaces.length > 0) {
+                detail.append(" impl=");
+                for (int i = 0; i < interfaces.length; i++) {
+                    if (i > 0) detail.append(',');
+                    detail.append(interfaces[i].getSimpleName());
+                }
+            }
+            h.Hchat.utils.HLog.e(TAG + detail);
         } catch (Throwable ignored) {
             // 诊断不得影响事件派发。
         }

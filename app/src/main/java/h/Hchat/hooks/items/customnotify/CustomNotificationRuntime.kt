@@ -96,6 +96,8 @@ object CustomNotificationRuntime {
     private const val QUICK_REPLY_CANCEL_DELAY_MS = 1_200L
     private const val EXTRA_REPLY_COMPLETION_TOKEN = "hchat_custom_notification_reply_completion_token"
     private const val MAX_MERGED_NOTIFICATION_LINES = 7
+    /** 通知头像缓存上限：每项是一个 Bitmap，绝不能随联系人数量无限增长。 */
+    private const val AVATAR_CACHE_LIMIT = 64
 
     private val installed = java.util.concurrent.atomic.AtomicBoolean(false)
     private val receiverRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1535,6 +1537,8 @@ object CustomNotificationRuntime {
         val bitmap = avatarSources(context, talker, primary, backup).firstNotNullOfOrNull { source ->
             loadBitmap(source)
         }
+        // 通知头像缓存以 wxid 为键且含 Bitmap，必须限长：联系人再多也不能无限常驻。
+        if (avatarCache.size >= AVATAR_CACHE_LIMIT) avatarCache.clear()
         avatarCache[talker] = bitmap
         return bitmap
     }
