@@ -4947,7 +4947,9 @@ public class DexFinder {
      * 表现为功能静默失效、或每次启动重新全量扫描（卡顿+耗电）。
      */
     private synchronized void saveCache() {
-        if (cachePrefs == null || runtimeCacheKey.length() == 0) return;
+        // 上游同步：局部防崩定位不能把尚未执行的公共 API 定位写成"完整快照"，
+        // 否则下次启动会认为缓存有效而跳过补定位，功能静默失效。
+        if (!resolvedAll || cachePrefs == null || runtimeCacheKey.length() == 0) return;
         try {
             SharedPreferences.Editor editor = cachePrefs.edit().clear();
             editor.putString(CACHE_KEY, runtimeCacheKey);

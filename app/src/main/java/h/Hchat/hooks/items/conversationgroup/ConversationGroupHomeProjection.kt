@@ -288,9 +288,49 @@ internal object ConversationGroupHomeProjection {
             hook(page, ModernPageHook(installation, updates, listField, conversation, contact, ::username), installation)
             hook(visible, RowVisibilityHook(installation, conversation, contact, ::username), installation)
         }
-        updates.forEach { update -> hook(update, ModernUpdateHook(installation, update), installation) }
+        updates.forEach { update ->
+            // 上游同步：增量更新之前先挂"绑定通知"回调，才能稳定拿到刷新入口。
+            installModernBindingHook(update, installation)
+            hook(update, ModernUpdateHook(installation, update), installation)
+        }
         true
     }.getOrElse { HLog.e("$TAG 安装首页投影失败", it); false }
+
+    /**
+     * 上游同步（改写为 API 102 写法）。
+     *
+     * 原生增量更新会先在 `update.parameterTypes[0]` 类型上回调一次绑定通知，
+     * 再走更新本身。只在 update 上挂后置回调时，刷新入口偶尔拿不到
+     * （日志表现为「没有可用的刷新入口」）；把绑定通知也挂上就能稳定捕获。
+     */
+    private fun installModernBindingHook(update: Method, installation: Installation) {
+        val types = update.parameterTypes
+        if (types.size != 3 || types[0] == Integer.TYPE) return
+        val bindings = KavaReflector.declaredMethods(update.declaringClass).filter {
+            !Modifier.isStatic(it.modifiers) && !Modifier.isAbstract(it.modifiers) &&
+                it.returnType == Void.TYPE && it.parameterTypes.contentEquals(arrayOf(types[0]))
+        }
+        val binding = bindings.singleOrNull() ?: run {
+            HLog.e("$TAG 首页原生列表绑定通知候选数异常: ${bindings.size}")
+            return
+        }
+        hook(binding, ModernBindingNoticeHook(installation, update, types[0]), installation)
+    }
+
+    private class ModernBindingNoticeHook(
+        private val installation: Installation,
+        private val update: Method,
+        private val rowType: Class<*>
+    ) : XposedInterface.Hooker {
+        override fun intercept(chain: XposedInterface.Chain): Any? {
+            val result = chain.proceed()
+            runCatching {
+                val argument = chain.args.firstOrNull()?.takeIf(rowType::isInstance) ?: return result
+                captureRefresh(installation, chain.thisObject, Refresh(update, WeakReference(argument)))
+            }
+            return result
+        }
+    }
 
     private fun captureRefresh(installation: Installation, owner: Any?, refresh: Refresh): Boolean = synchronized(lifecycleLock) {
         if (!isActive(installation)) return false
