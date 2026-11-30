@@ -130,13 +130,32 @@ class SelectedMessageModuleSender(
         val snapshot = batch.snapshots[batch.index]
         val directPlan = directPlan(batch, snapshot)
         if (directPlan != null) {
+            if (batch.pathLoggedIndex != batch.index) {
+                batch.pathLoggedIndex = batch.index
+                logger(
+                    "群发发送路径: type=${directPlan.type} 走模块直发",
+                    null
+                )
+            }
             sendDirectTarget(batch, snapshot, directPlan)
             return
         }
         val payload = snapshot.retransmit
         if (payload == null) {
+            // 没有任何可用的重发载荷：明确报错，避免“点了转发但什么都没发生”。
+            logger(
+                "群发发送跳过: type=${snapshot.type and 0xffff} msgId=${snapshot.msgId} 缺少重发载荷",
+                null
+            )
             completeCurrentMessage(batch)
             return
+        }
+        if (batch.pathLoggedIndex != batch.index) {
+            batch.pathLoggedIndex = batch.index
+            logger(
+                "群发发送路径: type=${snapshot.type and 0xffff} 走微信原生重发 retrType=${payload.retrType}",
+                null
+            )
         }
         if (batch.targetIndex >= batch.targets.size) {
             completeCurrentMessage(batch)
@@ -157,7 +176,15 @@ class SelectedMessageModuleSender(
             putExtra("Retr_MsgQuickShare", true)
             putExtra("Select_Conv_User", retransmitTargets.single())
             putExtra("custom_send_text", "")
-            putExtra("Retr_Msg_Type", payload.retrType)
+            // AppMsg（小程序卡片/公众号文章/引用等）必须走微信自己的转发配置表：
+            // 原生 ao5/s2、viewitems/y 转发 AppMsg 时都不设置 Retr_Msg_Type，
+            // 由 MsgRetransmitUI.onCreate 依据 mt5 配置表按真实消息类型选路径。
+            // 之前统一塞 retrType=2 会让小程序进入文本分支，微信侧直接丢弃。
+            if (isAppMsg(snapshot)) {
+                putExtra("Multi_Retr", true)
+            } else {
+                putExtra("Retr_Msg_Type", payload.retrType)
+            }
             putExtra("Retr_Msg_Id", payload.msgId)
             putExtra("Retr_MsgTalker", payload.sourceTalker)
             putExtra("Retr_Msg_content", payload.content)
@@ -214,7 +241,10 @@ class SelectedMessageModuleSender(
         }
         val canHandle = when (type) {
             1, 42, 48 -> messageApi != null && !payload?.content.isNullOrBlank()
-            49 -> !snapshot.isFile() && messageApi != null && !payload?.content.isNullOrBlank()
+            // type=49（AppMsg：小程序卡片、公众号文章、引用、聊天记录等）必须走微信原生重发通道。
+            // 模块自己拼 XML 直发时缺少小程序所需的 weappinfo/appinfo 等字段，
+            // 微信侧会判失败并静默丢弃 —— 表现就是「文字能转发、小程序转发没反应」。
+            49 -> false
             34, 43, 47, 62 -> mediaApi != null && source.isNotBlank() &&
                 (type == 47 || File(source).isFile)
             else -> false
@@ -255,6 +285,10 @@ class SelectedMessageModuleSender(
         advanceTargets(batch, 1, ForwardSendPolicy.MIN_SEND_INTERVAL_MS)
     }
 
+    /** AppMsg（type=49）：必须交给微信自己的转发配置表，不能指定 Retr_Msg_Type。 */
+    private fun isAppMsg(snapshot: SelectedMessageSnapshot): Boolean =
+        (snapshot.type and 0xffff) == 49
+
     private fun resolveVideoPath(snapshot: SelectedMessageSnapshot): String {
         val candidates = listOf(snapshot.retransmit?.fileName.orEmpty(), snapshot.imagePath)
             .map { it.trim() }
@@ -285,6 +319,7 @@ class SelectedMessageModuleSender(
         batch.targetIndex = 0
         batch.preparedSnapshotIndex = -1
         batch.directPlan = null
+        batch.pathLoggedIndex = -1
         if (batch.index >= batch.snapshots.size) {
             main.post { sendCurrent(batch) }
         } else {
@@ -364,6 +399,7 @@ class SelectedMessageModuleSender(
         var total: Int = 0,
         var preparedSnapshotIndex: Int = -1,
         var directPlan: DirectSendPlan? = null,
+        var pathLoggedIndex: Int = -1,
         val targetDelayMillis: Long,
         val itemDelayMillis: Long
     )
