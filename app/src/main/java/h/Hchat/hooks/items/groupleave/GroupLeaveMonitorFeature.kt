@@ -27,6 +27,13 @@ class GroupLeaveMonitorFeature : BaseFeature() {
         }
     }
 
+    override fun onFeatureDestroy(context: FeatureContext) {
+        // 释放后台线程与快照缓存：功能热重载会重新构造 Runtime，
+        // 不释放就会累积空闲线程和各群成员集合。
+        monitor?.release()
+        monitor = null
+    }
+
     companion object {
         const val ID = "group_leave_monitor"
     }

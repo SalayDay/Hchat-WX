@@ -33,11 +33,37 @@ class GroupLeaveMonitorRuntime(
     private val pendingInviteDetails = ConcurrentHashMap<String, PendingInviteDetail>()
     private val inviteCountLock = Any()
     private val atPattern = Regex("\\[AtWx=([^\\]]+)]")
-    private val worker = Handler(android.os.HandlerThread("Hchat-GroupLeave").apply {
-        start()
-    }.looper)
+    /** 懒创建：只有真正跑预加载时才起线程，避免每个进程白留一条空闲线程。 */
+    @Volatile private var workerThread: android.os.HandlerThread? = null
+    private val worker: Handler by lazy {
+        val thread = android.os.HandlerThread("Hchat-GroupLeave").apply { start() }
+        workerThread = thread
+        Handler(thread.looper)
+    }
+    @Volatile private var released = false
     /** 预加载只跑一次：DexReady 可能在启动期被重复投递。 */
     private val preloadStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * 释放线程与缓存。
+     *
+     * 功能热重载会重新构造 Runtime；原来每次构造都新建一条 HandlerThread 且从不退出，
+     * 反复重载就是一条条泄漏的后台线程（各自还持有 Looper 的 MessageQueue）。
+     */
+    fun release() {
+        released = true
+        memberSnapshots.clear()
+        memberNameCache.clear()
+        observedMemberNames.clear()
+        pendingInviteDetails.clear()
+        recentInserts.clear()
+        memberSnapshotWarmups.clear()
+        runCatching {
+            // 只有真的起过线程才需要退出，不能为了 quit 反而把线程创建出来。
+            workerThread?.quitSafely()
+        }
+        workerThread = null
+    }
 
     fun install(track: (Any?) -> Unit) {
         val changeApi = WeChatApis.contact().chatroomChanges() ?: WeChatApis.chatroomChanges()
@@ -68,6 +94,7 @@ class GroupLeaveMonitorRuntime(
      * 表现为“启动卡一下、消息偶发延迟”。改为丢到独立后台线程，并保证只执行一次。
      */
     fun preloadSnapshots() {
+        if (released) return
         if (!preloadStarted.compareAndSet(false, true)) return
         worker.post {
             runCatching {

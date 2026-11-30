@@ -103,7 +103,9 @@ object CrashReportRuntime : Application.ActivityLifecycleCallbacks {
             environmentHeader = buildEnvironmentHeader(application)
             // 系统 ANR trace 只有等待通道、没有 Java 栈，所以进程活着的时候得自己采样。
             // 这里与崩溃目录共用路径：卡顿证据落盘后，ANR 报告才能在下一次启动时回收它。
-            MainThreadStallWatchdog.install(crashDir)
+            // 只在"异常捕获"打开时才采样：它的产物仅用于生成崩溃报告，关着的时候
+            // 每 10 秒醒一次主线程纯属白耗电。
+            if (captureEnabled) MainThreadStallWatchdog.install(crashDir)
             if (captureEnabled) ensureJavaHandler()
         }.onFailure {
             prepared.set(false)
@@ -121,6 +123,9 @@ object CrashReportRuntime : Application.ActivityLifecycleCallbacks {
             discardPendingReports()
             return
         }
+        // prepare() 可能在上一次（捕获关闭时）已经跑过并提前返回；此时补装采样线程，
+        // 否则"先关后开"的用户永远拿不到卡顿证据。
+        crashDir?.let { MainThreadStallWatchdog.install(it) }
         if (!installed.compareAndSet(false, true)) {
             ensureJavaHandler()
             ensureNativeHandler()
