@@ -586,8 +586,17 @@ internal object ConversationGroupMenu {
 
     private fun addConversations(activity: Activity, groupId: String, onChanged: () -> Unit) {
         val currentIds = allConversationIds(activity, groupId)
+        // 已属于其它分组的会话不出现在候选/搜索列表里（祖先分组的会话仍保留，
+        // 子分组天然继承上级分组的内容）。
+        val ownedByOthers = ConversationGroupOwnership.ownedByOtherGroups(
+            ConversationGroupStore.load(activity),
+            groupId
+        )
         val candidates = WeChatApis.conversations()?.getRecentConversationUsernames(10000).orEmpty()
-            .filter { it.isNotBlank() && !ConversationGroupRuntime.isVirtualTalker(it) && it !in currentIds }
+            .filter {
+                it.isNotBlank() && !ConversationGroupRuntime.isVirtualTalker(it) &&
+                    it !in currentIds && it !in ownedByOthers
+            }
             .distinct()
         showConversationPicker(activity, candidates, "添加到当前分组", "添加") { selected ->
             val success = ConversationGroupStore.setConversationGroups(

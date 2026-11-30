@@ -1072,8 +1072,7 @@ object ConversationGroupRuntime {
         groups: List<ConversationGroup>,
         rootId: String,
         effectiveConversationIds: Map<String, List<String>> = emptyMap()
-    ): Set<String> {
-        val byParent = groups.groupBy { it.parentId }
+    ): Set<String> {        val byParent = groups.groupBy { it.parentId }
         val byId = groups.associateBy { it.id }
         val result = linkedSetOf<String>()
         val visited = hashSetOf<String>()
@@ -1088,8 +1087,7 @@ object ConversationGroupRuntime {
         return result
     }
 
-    private fun loadRecords(ids: Collection<String>): Map<String, ConversationRecord> {
-        if (ids.isEmpty()) return emptyMap()
+    private fun loadRecords(ids: Collection<String>): Map<String, ConversationRecord> {        if (ids.isEmpty()) return emptyMap()
         val database = WeChatApis.database() ?: throw IllegalStateException("消息数据库不可用，保留现有归属")
         val conversationApi = WeChatApis.conversations()
         val result = linkedMapOf<String, ConversationRecord>()

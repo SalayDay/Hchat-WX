@@ -5161,12 +5161,18 @@ internal fun loadConversationGroupOptions(
             }
         }
     }
+    // 已经在其它分组的会话不再出现在本分组的选择/搜索结果里，避免重复拉取。
+    val ownedByOthers = runCatching {
+        h.Hchat.hooks.items.conversationgroup.ConversationGroupOwnership
+            .ownedByOtherGroups(groups, currentGroupId)
+    }.getOrDefault(emptySet())
     val rows = conversationApi.getRecentConversationUsernames(10000)
     val result = linkedMapOf<String, ContactOption>()
     rows.forEach { username ->
         val talker = username.trim()
         if (talker.isBlank() || ConversationGroupRuntime.isVirtualTalker(talker) ||
-            talker in CONVERSATION_GROUP_EXCLUDED_TALKERS
+            talker in CONVERSATION_GROUP_EXCLUDED_TALKERS ||
+            talker in ownedByOthers
         ) return@forEach
         val contact = runCatching { contactApi?.getContact(talker) }.getOrNull()
         if (contact == null && talker != "filehelper" && talker !in assignedIds) return@forEach
