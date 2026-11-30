@@ -15,6 +15,10 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.libxposed.api.XposedInterface;
 
@@ -35,6 +39,26 @@ public final class WeChatMessageEventApi {
     private volatile boolean patHooked;
     private final ConcurrentHashMap<String, Long> recentPatEvents = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> recentDiagnosticLogs = new ConcurrentHashMap<>();
+
+    private static final AtomicBoolean EVENT_BACKLOG_LOGGED = new AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicLong EVENT_DROPPED =
+            new java.util.concurrent.atomic.AtomicLong();
+    private static final int EVENT_QUEUE_CAPACITY = 512;
+    private static final int EVENT_QUEUE_WARN = 64;
+    private static final LinkedBlockingQueue<Runnable> EVENT_QUEUE =
+            new LinkedBlockingQueue<>(EVENT_QUEUE_CAPACITY);
+    private static final ThreadPoolExecutor EVENT_EXECUTOR = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, EVENT_QUEUE,
+            runnable -> {
+                Thread thread = new Thread(runnable, "Hchat-EventDispatch");
+                thread.setDaemon(true);
+                thread.setPriority(Thread.NORM_PRIORITY);
+                return thread;
+            },
+            (runnable, executor) -> {
+                // 队列满时丢弃并计数：宁可漏一次事件，也不把微信消息线程拖死。
+                EVENT_DROPPED.incrementAndGet();
+            });
 
     public WeChatMessageEventApi(DexFinder dexFinder,
                                  WeChatAccountApi accountApi,
@@ -119,31 +143,60 @@ public final class WeChatMessageEventApi {
             timing.type = parsed.type;
             timing.contentLength = parsed.content != null ? parsed.content.length() : 0;
 
+            // 解析必须在 Hook 线程完成（原生对象随后会被回收），但订阅者不在消息线程执行：
+            // 任何 handler 的数据库/IO 阻塞都会直接拖慢微信收消息，表现为“消息延迟、偶尔断流”。
             stageStarted = diagnosticNow();
             try {
-                eventBus.post(new Events.MessageReceived(
+                final Events.MessageReceived messageEvent = new Events.MessageReceived(
                         parsed.xml, parsed.sender, parsed.talker, parsed.content,
                         String.valueOf(parsed.type), parsed.createTimeSeconds, parsed.msgSvrId,
-                        parsed.msgSource, parsed.selfWxId));
+                        parsed.msgSource, parsed.selfWxId);
+                final Events.RedPacketDetected redPacketEvent = parsed.redPacketMessage
+                        ? new Events.RedPacketDetected(
+                                "WeChatMessageEventApi",
+                                parsed.xml,
+                                parsed.sender,
+                                parsed.talker,
+                                parsed.nativeUrl,
+                                parsed.exclusiveRecvUser)
+                        : null;
+                submitEventDispatch(messageEvent, redPacketEvent);
             } finally {
                 timing.messagePostMs += diagnosticElapsed(stageStarted);
             }
-            if (parsed.redPacketMessage) {
-                stageStarted = diagnosticNow();
-                try {
-                    eventBus.post(new Events.RedPacketDetected(
-                            "WeChatMessageEventApi",
-                            parsed.xml,
-                            parsed.sender,
-                            parsed.talker,
-                            parsed.nativeUrl,
-                            parsed.exclusiveRecvUser));
-                } finally {
-                    timing.redPacketPostMs += diagnosticElapsed(stageStarted);
-                }
-            }
         } catch (Throwable e) {
             log("派发消息事件失败: " + e.getMessage());
+        }
+    }
+
+    /**
+     * 把订阅者回调移到单线程队列：消息线程只做入队，保持原有先后顺序，
+     * 但不再被任何一个订阅者的数据库/IO 阻塞。队列满时丢弃并告警，避免无限堆积。
+     */
+    private void submitEventDispatch(Events.MessageReceived messageEvent, Events.RedPacketDetected redPacketEvent) {
+        final EventBus bus = eventBus;
+        if (bus == null) return;
+        try {
+            if (EVENT_QUEUE.size() >= EVENT_QUEUE_WARN) {
+                if (EVENT_BACKLOG_LOGGED.compareAndSet(false, true)) {
+                    log("消息事件队列积压: " + EVENT_QUEUE.size() + "，检查订阅者是否阻塞");
+                }
+            }
+            EVENT_EXECUTOR.execute(() -> {
+                try {
+                    bus.post(messageEvent);
+                    if (redPacketEvent != null) bus.post(redPacketEvent);
+                } catch (Throwable ignored) {
+                    // 单个事件失败不能影响后续消息。
+                }
+            });
+        } catch (Throwable e) {
+            log("消息事件入队失败，改为同步派发: " + e.getMessage());
+            try {
+                bus.post(messageEvent);
+                if (redPacketEvent != null) bus.post(redPacketEvent);
+            } catch (Throwable ignored) {
+            }
         }
     }
 

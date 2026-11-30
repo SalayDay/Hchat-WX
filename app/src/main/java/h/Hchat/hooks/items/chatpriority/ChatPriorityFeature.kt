@@ -175,8 +175,13 @@ private class ChatPriorityRuntime(
     private fun installConversationChangeDefender() {
         runCatching {
             val changes = h.Hchat.hooks.api.core.WeChatApis.conversationChanges() ?: return
-            conversationSubscription = changes.subscribe {
-                if (levels.isEmpty()) return@subscribe
+            conversationSubscription = changes.subscribe { change ->
+                val levelsNow = levels
+                if (levelsNow.isEmpty()) return@subscribe
+                // 只有变更涉及“已设优先级”的会话时才重排：新消息会让所有会话都触发一次变更，
+                // 无条件重排会在消息线程上反复扫描列表，直接拖慢收消息。
+                val affected = runCatching { change?.affectedUsernames().orEmpty() }.getOrDefault(emptyArray())
+                if (affected.none { levelsNow.containsKey(it) }) return@subscribe
                 mainHandler.removeCallbacks(defenderTask)
                 mainHandler.postDelayed(defenderTask, DEFENDER_DELAY_MS)
             }

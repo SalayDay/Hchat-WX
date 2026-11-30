@@ -19,6 +19,10 @@ public final class EventBus {
     private final ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<HandlerEntry<?>>> handlers =
             new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Class<?>, Object> stickyEvents = new ConcurrentHashMap<>();
+    /** 事件类型 → 上次慢处理日志时间，用于 10 秒去重。 */
+    private final ConcurrentHashMap<Class<?>, Long> slowHandlerLogs = new ConcurrentHashMap<>();
+    /** 单个 handler 超过该耗时即记录，说明它可能拖慢微信的消息线程。 */
+    private static final long SLOW_HANDLER_MS = 16L;
 
     private EventBus() {}
 
@@ -120,12 +124,34 @@ public final class EventBus {
     }
 
     private <E> void dispatch(E event, EventHandler<?> rawHandler) {
+        long started = android.os.SystemClock.elapsedRealtime();
         try {
             @SuppressWarnings("unchecked")
             EventHandler<E> handler = (EventHandler<E>) rawHandler;
             handler.handleEvent(event);
         } catch (Throwable e) {
             logHandlerError(event.getClass(), rawHandler, e);
+        } finally {
+            reportSlowHandler(event.getClass(), rawHandler, started);
+        }
+    }
+
+    /**
+     * 订阅者在消息线程里同步执行，一旦某个 handler 卡住，微信收消息就会被拖慢。
+     * 这里只在超过阈值时记录 handler 类名与耗时（10 秒去重），用于定位真实瓶颈。
+     */
+    private void reportSlowHandler(Class<?> eventType, EventHandler<?> handler, long started) {
+        try {
+            long elapsed = android.os.SystemClock.elapsedRealtime() - started;
+            if (elapsed < SLOW_HANDLER_MS) return;
+            long now = android.os.SystemClock.elapsedRealtime();
+            Long previous = slowHandlerLogs.get(eventType);
+            if (previous != null && now - previous < 10_000L) return;
+            slowHandlerLogs.put(eventType, now);
+            h.Hchat.utils.HLog.e(TAG + " 事件处理偏慢: " + eventType.getSimpleName()
+                    + " handler=" + handler.getClass().getSimpleName() + " 耗时=" + elapsed + "ms");
+        } catch (Throwable ignored) {
+            // 诊断不得影响事件派发。
         }
     }
 

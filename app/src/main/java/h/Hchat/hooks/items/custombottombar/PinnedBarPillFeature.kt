@@ -73,7 +73,8 @@ class PinnedBarPillFeature : BaseFeature() {
     companion object {
         const val ID = "pinned_bar_pill"
         const val KEY_ENABLED = "enabled"
-        const val DEFAULT_ENABLED = true
+        /** 默认关闭：胶囊化会改变首页观感，交给用户显式开启。 */
+        const val DEFAULT_ENABLED = false
         const val HOST_ACTIVITY = "com.tencent.mm.ui.MMFragmentActivity"
     }
 }
