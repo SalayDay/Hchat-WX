@@ -103,8 +103,35 @@ internal class ChatPriorityRows(
             val virtual = createVirtualConversation(shape, username) ?: return@runCatching null
             builder.buildRow?.let { KavaReflector.invokeOrThrow(it, owner, virtual, null) }
         }.onFailure { logOnce("原生会话行构造失败 ($username)", it) }.getOrNull()
+        // 原生 builder 对“库里没有记录”的会话不会产出标题，界面就是一条空白行；
+        // 用联系人显示名回填标题字段，保证优先会话至少能看出是谁。
+        fillDisplayFields(row, username)
         rowCache[username] = CachedRow(row, now)
         return row
+    }
+
+    /** 行对象的标题字段：`cp5/a0` 里第一个 CharSequence 就是列表标题。 */
+    private fun titleField(rowClass: Class<*>): Field? {
+        var current: Class<*>? = rowClass
+        while (current != null && current != Any::class.java) {
+            KavaReflector.declaredFields(current).firstOrNull {
+                !Modifier.isStatic(it.modifiers) && it.type == CharSequence::class.java
+            }?.let { return it }
+            current = current.superclass
+        }
+        return null
+    }
+
+    private fun fillDisplayFields(row: Any?, username: String) {
+        if (row == null) return
+        val field = titleField(row.javaClass) ?: return
+        val current = KavaReflector.readField(field, row) as? CharSequence
+        if (!current.isNullOrBlank()) return
+        val displayName = runCatching {
+            h.Hchat.hooks.api.core.WeChatApis.contacts()?.getDisplayName(username)
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: username
+        KavaReflector.writeField(field, row, displayName)
+        logOnce("已为无记录会话回填标题（$displayName）", null)
     }
 
     fun clearConversationCache() {

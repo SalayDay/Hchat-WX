@@ -84,6 +84,8 @@ private class ChatPriorityRuntime(
     private val listFields = WeakHashMap<Class<*>, Field>()
     @Volatile private var lastPageSource: java.lang.ref.WeakReference<Any>? = null
     @Volatile private var activeRowClass: Class<*>? = null
+    @Volatile private var lastRefreshAt = 0L
+    @Volatile private var lastRefreshEntries = -1
     private val applyLogged = AtomicBoolean(false)
     private val menuLogged = AtomicBoolean(false)
     private val missingLogged = AtomicBoolean(false)
@@ -425,6 +427,11 @@ private class ChatPriorityRuntime(
             HLog.event("[Hchat:ChatPriority] 当前没有优先会话，跳过重排（保持微信原生顺序）")
             return
         }
+        // 保存会同时触发“直接调用”和“配置变更监听”两次刷新，去重避免重复插入/重复日志。
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastRefreshAt < REFRESH_DEDUPE_MS && lastRefreshEntries == levels.size) return
+        lastRefreshAt = now
+        lastRefreshEntries = levels.size
         attemptRefresh(hint, 0)
     }
 
@@ -789,6 +796,7 @@ private class ChatPriorityRuntime(
         const val MAX_ADAPTER_GRAPH_DEPTH = 5
         const val MAX_REFRESH_ATTEMPTS = 3
         const val REFRESH_RETRY_DELAY_MS = 250L
+        const val REFRESH_DEDUPE_MS = 500L
         const val DEFENDER_DELAY_MS = 300L
     }
 }
