@@ -33,6 +33,11 @@ class GroupLeaveMonitorRuntime(
     private val pendingInviteDetails = ConcurrentHashMap<String, PendingInviteDetail>()
     private val inviteCountLock = Any()
     private val atPattern = Regex("\\[AtWx=([^\\]]+)]")
+    private val worker = Handler(android.os.HandlerThread("Hchat-GroupLeave").apply {
+        start()
+    }.looper)
+    /** 预加载只跑一次：DexReady 可能在启动期被重复投递。 */
+    private val preloadStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun install(track: (Any?) -> Unit) {
         val changeApi = WeChatApis.contact().chatroomChanges() ?: WeChatApis.chatroomChanges()
@@ -51,26 +56,37 @@ class GroupLeaveMonitorRuntime(
                 handleObservedMessage(message)
             })
         }
-        preloadSnapshots()
+        // install() 本身也是在启动期同步链路里被调用的，这里同样不要阻塞。
+        worker.post { preloadSnapshots() }
     }
 
+    /**
+     * 预加载群成员快照。
+     *
+     * 这里会遍历全部群并逐个建集合，在低端机上耗时接近 200ms。它原本直接在
+     * `Events.DexReady` 的派发线程上同步执行，正好压在微信启动与收消息的关键路径，
+     * 表现为“启动卡一下、消息偶发延迟”。改为丢到独立后台线程，并保证只执行一次。
+     */
     fun preloadSnapshots() {
-        runCatching {
-            val chatrooms = WeChatApis.contact().chatrooms() ?: return
-            for (room in chatrooms.getChatrooms()) {
-                val groupId = room.chatroomId.trim()
-                if (groupId.isEmpty()) continue
-                val members = room.memberIds
-                    .asSequence()
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .toCollection(LinkedHashSet())
-                if (members.isEmpty()) continue
-                memberSnapshots.putIfAbsent(groupId, members)
-                rememberCurrentGroupNickNames(groupId, members)
+        if (!preloadStarted.compareAndSet(false, true)) return
+        worker.post {
+            runCatching {
+                val chatrooms = WeChatApis.contact().chatrooms() ?: return@post
+                for (room in chatrooms.getChatrooms()) {
+                    val groupId = room.chatroomId.trim()
+                    if (groupId.isEmpty()) continue
+                    val members = room.memberIds
+                        .asSequence()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .toCollection(LinkedHashSet())
+                    if (members.isEmpty()) continue
+                    memberSnapshots.putIfAbsent(groupId, members)
+                    rememberCurrentGroupNickNames(groupId, members)
+                }
+            }.onFailure {
+                logger("预加载群成员快照失败", it)
             }
-        }.onFailure {
-            logger("预加载群成员快照失败", it)
         }
     }
 
