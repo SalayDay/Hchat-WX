@@ -108,6 +108,9 @@ class GroupLeaveMonitorRuntime(
         rememberDisplayNames(groupId, change)
         val current = currentMembers(change)
         if (current.isEmpty()) return
+        // 成员快照同样常驻内存：一个群几百个 wxid 字符串，群多时占用可观。
+        // 超过上限就整表清空，命中失败退回“首次观测”语义（只做 warmup，不误报）。
+        if (memberSnapshots.size >= MEMBER_SNAPSHOT_LIMIT) memberSnapshots.clear()
         rememberCurrentGroupNickNames(groupId, current)
         val previous = memberSnapshots.put(groupId, current)
         if (previous == null) {
@@ -170,6 +173,7 @@ class GroupLeaveMonitorRuntime(
         members.forEachIndexed { index, wxid ->
             val name = names.getOrNull(index)?.trim().orEmpty()
             if (wxid.isNotBlank() && name.isNotBlank() && name != wxid) {
+                trimMemberNameCacheIfNeeded()
                 memberNameCache[cacheKey(groupId, wxid)] = name
             }
         }
@@ -407,9 +411,20 @@ class GroupLeaveMonitorRuntime(
             val key = cacheKey(groupId, member.wxid)
             val now = System.currentTimeMillis()
             cleanupObservedMemberNames(now)
+            trimMemberNameCacheIfNeeded()
             memberNameCache[key] = name
             observedMemberNames[key] = ObservedMemberName(name, now + OBSERVED_MEMBER_NAME_TTL_MS)
         }
+    }
+
+    /**
+     * 群昵称缓存按 `groupId|memberId` 建键，一个群几百人、几十个群就是上万条常驻字符串。
+     * 原实现只写不清，长时间使用后内存只增不减；这里超过上限就整表清空（可按需重建，
+     * 命中失败只会退回实时查询，不影响功能正确性）。
+     */
+    private fun trimMemberNameCacheIfNeeded() {
+        if (memberNameCache.size < MEMBER_NAME_CACHE_LIMIT) return
+        memberNameCache.clear()
     }
 
     private fun observedMemberName(groupId: String, memberId: String): String {
@@ -1340,6 +1355,10 @@ class GroupLeaveMonitorRuntime(
         const val OBSERVED_MEMBER_NAME_TTL_MS = 120000L
         const val JOIN_NAME_RESOLVE_TIMEOUT_MS = 2000L
         const val JOIN_NAME_RETRY_INTERVAL_MS = 100L
+        /** 群昵称缓存上限：超出即整表清空，避免长期累积。 */
+        const val MEMBER_NAME_CACHE_LIMIT = 4096
+        /** 群成员快照上限：每个群存一整份成员集合，群多时必须限长。 */
+        const val MEMBER_SNAPSHOT_LIMIT = 256
         val INVITE_KEYWORDS = listOf("邀请", "invited")
         val INVITE_JOIN_KEYWORDS = listOf("加入了群聊", "joined the group chat", "join the group chat")
         val INVITE_LEFT_KEYWORDS = listOf("移出了群聊", "退出了群聊", "left the group chat", "removed from the group chat")

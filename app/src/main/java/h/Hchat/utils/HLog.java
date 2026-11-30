@@ -522,6 +522,10 @@ public final class HLog {
     }
 
     private static void appendCapture(String text, boolean force) {
+        // 采集关闭时（绝大多数用户）先返回，不要先做日期格式化与字符串拼接：
+        // 原来无论开关如何，每条日志都会走一次 SimpleDateFormat.format + 两次 concat，
+        // 在消息绑定这类高频路径上就是白白的对象分配与 GC 压力。
+        if (!force && !captureEnabled) return;
         long now = System.currentTimeMillis();
         String line;
         try {

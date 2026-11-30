@@ -71,8 +71,21 @@ class RealNameTailScheduler(
         val key = taskKey(room, id)
         val last = messageQueryTs[key]
         if (last != null && now - last < AUTO_QUERY_MIN_GAP_MS) return
+        trimTimestampCaches()
         messageQueryTs[key] = now
         enqueueQueryTask(room, id)
+    }
+
+    /**
+     * `messageQueryTs` / `renderQueryTs` 以 `room|wxid` 为键，长期使用会随群成员组合
+     * 无限增长（每个键都是新字符串）。这些表只用于“去抖/冷却”，过期后本就无效，
+     * 因此超过上限时直接整体清空即可，不会改变任何业务判定。
+     */
+    private fun trimTimestampCaches() {
+        if (messageQueryTs.size >= TIMESTAMP_CACHE_LIMIT) messageQueryTs.clear()
+        if (renderQueryTs.size >= TIMESTAMP_CACHE_LIMIT) renderQueryTs.clear()
+        if (retryUntil.size >= TIMESTAMP_CACHE_LIMIT) retryUntil.clear()
+        if (retryCount.size >= TIMESTAMP_CACHE_LIMIT) retryCount.clear()
     }
 
     fun onVisible(roomId: String?, wxid: String?) {
@@ -88,6 +101,7 @@ class RealNameTailScheduler(
         val now = System.currentTimeMillis()
         val last = renderQueryTs[key]
         if (last == null || now - last >= VISIBLE_DIRECT_QUERY_COOLDOWN_MS) {
+            trimTimestampCaches()
             renderQueryTs[key] = now
             tryImmediateQuery(room, id)
         }
@@ -401,6 +415,8 @@ class RealNameTailScheduler(
         private val instances = AtomicLong()
         private const val RENDER_QUERY_QUEUE_LIMIT = 80
         private const val AUTO_QUERY_QUEUE_LIMIT = 12
+        /** 去抖/冷却时间戳表的入口上限：超出即整表清空（过期项本就无效）。 */
+        private const val TIMESTAMP_CACHE_LIMIT = 2048
         private const val SERIAL_QUERY_GAP_MS = 800L
         private const val SERIAL_QUERY_JITTER_MS = 700L
         private const val QUERY_TIMEOUT_MS = 12_000L
