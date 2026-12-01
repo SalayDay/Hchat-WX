@@ -247,7 +247,6 @@ private class ChatImmersionRuntime(
             return
         }
         if (activity.isFinishing) return
-        val immersivePage = globalBackgroundActive()
         val hits = clearBars(activity, decor)
         // 真正的沉浸：状态栏与页面同色、标题栏加同色渐变遮罩，标题文字始终有底色，
         // 不是把栏清成透明让文字直接压在内容上。
@@ -259,10 +258,15 @@ private class ChatImmersionRuntime(
         val pageColor = synchronized(sampledColors) { sampledColors[activity] }
             ?: (sampleContentColor(activity, decor) ?: pageBackgroundColor(activity, decor))
                 .also { color -> synchronized(sampledColors) { sampledColors[activity] = color } }
-        applyTitleScrim(activity, decor, pageColor)
+        val chatPage = isChattingPage(activity, decor)
         applyStatusBar(activity, pageColor)
-        if (immersivePage) {
-            hideChatWallpapers(activity, decor)
+        if (!chatPage) {
+            applyTitleScrim(activity, decor, pageColor)
+        }
+        // 聊天页「独立沉浸」：不铺标题遮罩，标题栏与输入面板只做清底，
+        // 让壁纸/内容直接透到状态栏，不需要先开「全局背景」。
+        if (globalBackgroundActive()) {
+            if (chatPage) hideChatWallpapers(activity, decor)
             ThemeViewSurfaces.clearOpaqueBackdrops(
                 activity,
                 decor,
@@ -273,10 +277,36 @@ private class ChatImmersionRuntime(
         ensureLayoutListener(activity, decor)
         logOnce(
             "聊天沉浸式：${activity.javaClass.simpleName} 命中标题栏/输入面板 " +
-                "${hits.first}/${hits.second} 个；状态栏与标题栏已按页面底色沉浸" +
-                "（#${Integer.toHexString(pageColor and 0xFFFFFF)}，取色=$colorSource）；页面背景层=" +
-                (if (immersivePage) "已透明（全局背景已开启）" else "保留（全局背景未开启）")
+                "${hits.first}/${hits.second} 个；状态栏已按" +
+                (if (chatPage) "聊天页独立沉浸" else "页面底色沉浸") +
+                "（#${Integer.toHexString(pageColor and 0xFFFFFF)}，取色=$colorSource）；" +
+                "标题遮罩=" + (if (chatPage) "跳过（让壁纸透出）" else "已应用") +
+                "；页面背景层=" +
+                (if (globalBackgroundActive()) "已透明（全局背景已开启）" else "保留（全局背景未开启）")
         )
+    }
+
+    /**
+     * 是否为聊天页。
+     *
+     * 聊天页的沉浸与其它页面不同：它自带壁纸层（`ChattingImageBGView`），不能再铺
+     * 同色渐变遮罩——铺了就把壁纸盖住，看起来像"顶部一条死板的色带"。所以这里识别
+     * 聊天页，改为"只清底、不遮罩、状态栏取壁纸色"的独立沉浸。
+     */
+    private fun isChattingPage(activity: Activity, decor: ViewGroup): Boolean {
+        if (activity.javaClass.name.startsWith("com.tencent.mm.ui.chatting.")) return true
+        var found = false
+        traverse(decor) { view ->
+            if (found) return@traverse
+            val name = view.javaClass.name
+            if (name == "com.tencent.mm.ui.chatting.ChattingImageBGView" ||
+                name.contains("ChattingUI") ||
+                name.contains("ChattingLayout")
+            ) {
+                found = true
+            }
+        }
+        return found
     }
 
     /**
