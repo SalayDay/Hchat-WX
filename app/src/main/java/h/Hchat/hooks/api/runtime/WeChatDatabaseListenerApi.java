@@ -527,14 +527,38 @@ public final class WeChatDatabaseListenerApi {
     }
 
     private void dispatch(DatabaseChange change) {
-        for (Listener listener : listeners) {
-            try {
-                listener.onDatabaseChanged(change);
-            } catch (Throwable e) {
-                log("数据库变更监听回调失败: " + e.getMessage());
+        if (listeners.isEmpty()) return;
+        // 变更回调原来直接在微信写库线程上同步跑：实测单次派发可占 34ms（insert l），
+        // 而写库线程被占住会连带拖慢消息落库与接收。改成单线程异步、保持顺序。
+        try {
+            DISPATCH_EXECUTOR.execute(() -> {
+                for (Listener listener : listeners) {
+                    try {
+                        listener.onDatabaseChanged(change);
+                    } catch (Throwable e) {
+                        log("数据库变更监听回调失败: " + e.getMessage());
+                    }
+                }
+            });
+        } catch (Throwable rejected) {
+            // 线程池已关闭（进程收尾）时退回同步派发，不丢变更。
+            for (Listener listener : listeners) {
+                try {
+                    listener.onDatabaseChanged(change);
+                } catch (Throwable e) {
+                    log("数据库变更监听回调失败: " + e.getMessage());
+                }
             }
         }
     }
+
+    /** 数据库变更派发线程：单线程保序，避免回调阻塞微信写库线程。 */
+    private static final java.util.concurrent.ExecutorService DISPATCH_EXECUTOR =
+            java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "Hchat-DbDispatch");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     private long resultToLong(Object result) {
         return result instanceof Number ? ((Number) result).longValue() : 0;

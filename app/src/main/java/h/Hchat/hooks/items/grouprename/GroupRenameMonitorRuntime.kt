@@ -28,6 +28,16 @@ class GroupRenameMonitorRuntime(
     private val memberSnapshotWarmups = ConcurrentHashMap<String, Long>()
     private val recentInserts = ConcurrentHashMap<String, Long>()
     private val atPattern = Regex("\\[AtWx=([^\\]]+)]")
+    /** 懒创建的后台线程：预加载会遍历所有群，不能占用 DexReady 派发线程。 */
+    @Volatile private var workerThread: android.os.HandlerThread? = null
+    private val worker: android.os.Handler by lazy {
+        val thread = android.os.HandlerThread("Hchat-GroupRename").apply { start() }
+        workerThread = thread
+        android.os.Handler(thread.looper)
+    }
+    @Volatile private var released = false
+    /** 预加载只跑一次：DexReady 与 install 都会触发。 */
+    private val preloadStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun install(track: (Any?) -> Unit) {
         val changes = WeChatApis.contact().chatroomChanges() ?: WeChatApis.chatroomChanges()
@@ -39,27 +49,54 @@ class GroupRenameMonitorRuntime(
         preloadSnapshots()
     }
 
+    /**
+     * 预加载群成员与群昵称快照。
+     *
+     * 这里会遍历**所有群**并为每个群构建成员集合、再取一次群昵称表，实测在
+     * DexReady 上占 380ms。原来它同步跑在事件派发线程上（install 里还额外再跑一次），
+     * 直接拖慢启动与其它功能的安装。现在改为后台线程执行，并且只跑一次。
+     */
     fun preloadSnapshots() {
-        runCatching {
-            val chatrooms = WeChatApis.contact().chatrooms() ?: return
-            for (room in chatrooms.getChatrooms()) {
-                val groupId = room.chatroomId.trim()
-                if (groupId.isEmpty()) continue
-                val members = room.memberIds
-                    .asSequence()
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .toCollection(LinkedHashSet())
-                if (members.isEmpty()) continue
-                memberSnapshots.putIfAbsent(groupId, members)
-                val names = currentGroupNickNames(groupId, members, null)
-                if (names.isNotEmpty()) {
-                    memberNickSnapshots.putIfAbsent(groupId, names)
+        if (released) return
+        if (!preloadStarted.compareAndSet(false, true)) return
+        worker.post {
+            runCatching {
+                val chatrooms = WeChatApis.contact().chatrooms() ?: return@post
+                for (room in chatrooms.getChatrooms()) {
+                    if (released) return@post
+                    val groupId = room.chatroomId.trim()
+                    if (groupId.isEmpty()) continue
+                    if (memberSnapshots.size >= SNAPSHOT_LIMIT) {
+                        memberSnapshots.clear()
+                        memberNickSnapshots.clear()
+                    }
+                    val members = room.memberIds
+                        .asSequence()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .toCollection(LinkedHashSet())
+                    if (members.isEmpty()) continue
+                    memberSnapshots.putIfAbsent(groupId, members)
+                    val names = currentGroupNickNames(groupId, members, null)
+                    if (names.isNotEmpty()) {
+                        memberNickSnapshots.putIfAbsent(groupId, names)
+                    }
                 }
+            }.onFailure {
+                logger("预加载群成员改名快照失败", it)
             }
-        }.onFailure {
-            logger("预加载群成员改名快照失败", it)
         }
+    }
+
+    /** 释放线程与快照缓存（功能热重载会重新构造 Runtime）。 */
+    fun release() {
+        released = true
+        memberSnapshots.clear()
+        memberNickSnapshots.clear()
+        memberSnapshotWarmups.clear()
+        recentInserts.clear()
+        runCatching { workerThread?.quitSafely() }
+        workerThread = null
     }
 
     private fun handleChatroomChange(change: WeChatChatroomChangeApi.ChatroomChange) {
@@ -511,5 +548,7 @@ class GroupRenameMonitorRuntime(
         const val DEDUP_WINDOW_MS = 5000L
         const val SNAPSHOT_WARMUP_MS = 15_000L
         const val BULK_SYNC_THRESHOLD = 10
+        /** 快照表上限：每群存一份成员集合，群多时必须限长。 */
+        const val SNAPSHOT_LIMIT = 256
     }
 }

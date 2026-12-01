@@ -28,6 +28,12 @@ class GroupRenameMonitorFeature : BaseFeature() {
         }
     }
 
+    override fun onFeatureDestroy(context: FeatureContext) {
+        // 释放后台线程与快照缓存：热重载会重新构造 Runtime，不释放会累积线程与集合。
+        runtime?.release()
+        runtime = null
+    }
+
     companion object {
         const val ID = "group_rename_monitor"
     }
