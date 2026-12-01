@@ -4,6 +4,7 @@ import h.Hchat.hooks.items.script.engine.preprocess.AnnotationIgnorePreprocess;
 import h.Hchat.hooks.items.script.engine.preprocess.DefaultArgsDesugar;
 import h.Hchat.hooks.items.script.engine.preprocess.ImplicitDefaultConstructorPreprocess;
 import h.Hchat.hooks.items.script.engine.preprocess.KtStringTemplate;
+import h.Hchat.hooks.items.script.engine.preprocess.UnicodeEscapePreprocess;
 import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -37,7 +38,10 @@ public final class RustScriptSyntaxValidator {
 
     static Result preprocess(String source) {
         Objects.requireNonNull(source, "source");
-        String annotations = AnnotationIgnorePreprocess.rewrite(source);
+        // Unicode 转义要在最前面处理：后面几步都是按字面量边界扫描的，
+        // 先把转义序列变成真实字符，长度/行号统计才对得上。
+        String unescaped = UnicodeEscapePreprocess.rewrite(source);
+        String annotations = AnnotationIgnorePreprocess.rewrite(unescaped);
         String defaults = DefaultArgsDesugar.rewrite(annotations);
         boolean originalLineNumbers = defaults.equals(annotations);
         String templates = KtStringTemplate.rewrite(defaults);

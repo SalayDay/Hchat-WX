@@ -74,8 +74,8 @@ private class ChatMessageEnterAnimationRuntime(
     /** 每个适配器一份判定状态：不同聊天页的适配器互不影响。 */
     private val gates = Collections.synchronizedMap(WeakHashMap<Any, ChatAnimationBindGate>())
 
-    /** 正在播放入场动画的 View；动画结束前不做复位，避免被打断后停在半路。 */
-    private val animating = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
+    /** 正在播放入场动画的 View → 开始时间（elapsedRealtime），用于兜底超时复位。 */
+    private val animating = Collections.synchronizedMap(WeakHashMap<View, Long>())
 
     /** 同一轮绑定里两参/三参层层回调的深度，只在最外层播放动画。 */
     private val bindDepth = ThreadLocal<Int>()
@@ -254,8 +254,10 @@ private class ChatMessageEnterAnimationRuntime(
 
     private fun animate(view: View) {
         val distance = view.resources.displayMetrics.density * START_OFFSET_DP
-        view.animate().cancel()
-        animating[view] = true
+        // 同一 View 可能被连续复用（发消息后会重绑好几次）：先彻底收掉上一轮，
+        // 否则旧动画的结束回调可能永远不来，把 0.90 的缩放永久留在行上。
+        stopAnimating(view)
+        animating[view] = android.os.SystemClock.elapsedRealtime()
         view.alpha = 0f
         view.scaleX = START_SCALE
         view.scaleY = START_SCALE
@@ -267,22 +269,51 @@ private class ChatMessageEnterAnimationRuntime(
             .translationY(0f)
             .setDuration(DURATION_MS)
             .setInterpolator(OvershootInterpolator(1.15f))
-            .withEndAction {
-                animating.remove(view)
-                applyDefault(view)
-            }
+            // 必须用 listener 同时接管「结束」和「取消」：
+            // withEndAction 在动画被取消时不会执行，那正是「发完消息自己那行变小」的成因。
+            .setListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    finishAnimating(view)
+                }
+
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    finishAnimating(view)
+                }
+            })
             .start()
+    }
+
+    /** 当前动画正常结束/被取消：清标记并复位。 */
+    private fun finishAnimating(view: View) {
+        animating.remove(view)
+        applyDefault(view)
+    }
+
+    /** 取消并复位某个 View 上的动画（不看标记，无条件收尾）。 */
+    private fun stopAnimating(view: View) {
+        animating.remove(view)
+        runCatching { view.animate().cancel() }
+        applyDefault(view)
     }
 
     /**
      * 非入场行一律复位。
      *
-     * 已经在本轮动画里的 View 不打断，只清理上一轮遗留的变换。
+     * 真正在播的那一轮不打断（否则每绑一次就闪一下），但这里加了**超时上限**：
+     * 之前只要 View 还在 `animating` 里就无条件跳过复位，一旦结束回调因取消而丢失，
+     * 该行会永久停在 0.90 的缩小状态——这就是「发消息后自己那行变小」的成因。
      */
     private fun reset(view: View) {
-        if (animating.containsKey(view)) return
+        val startedAt = synchronized(animating) { animating[view] }
+        if (startedAt != null) {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+            if (elapsed < DURATION_MS + STUCK_GUARD_MS) return
+            // 超出正常时长仍在标记里：回调没来，强制收尾。
+            stopAnimating(view)
+            return
+        }
         if (isDefault(view)) return
-        view.animate().cancel()
+        runCatching { view.animate().cancel() }
         applyDefault(view)
     }
 
@@ -301,10 +332,7 @@ private class ChatMessageEnterAnimationRuntime(
         val snapshot = synchronized(animating) { animating.keys.toList() }
         if (snapshot.isEmpty()) return
         for (view in snapshot) {
-            runCatching {
-                view.animate().cancel()
-                applyDefault(view)
-            }
+            runCatching { stopAnimating(view) }
         }
         animating.clear()
     }
@@ -315,5 +343,7 @@ private class ChatMessageEnterAnimationRuntime(
         const val DURATION_MS = 200L
         const val START_SCALE = 0.90f
         const val START_OFFSET_DP = 8f
+        /** 超过动画时长这么多毫秒仍在标记里，就认定结束回调已丢失并强制复位。 */
+        const val STUCK_GUARD_MS = 400L
     }
 }
