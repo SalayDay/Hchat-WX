@@ -125,6 +125,8 @@ private class ChatImmersionRuntime(
     /** 原状态栏颜色 / 原图标亮色标记，关闭功能时逐项还原。 */
     private val originalStatusBarColors = Collections.synchronizedMap(WeakHashMap<Activity, Int>())
     private val originalLightStatusBar = Collections.synchronizedMap(WeakHashMap<Activity, Boolean>())
+    /** 每个 Activity 的「内容底色」采样结果：onResume 采一次，布局回调复用，避免重复整树渲染。 */
+    private val sampledColors = Collections.synchronizedMap(WeakHashMap<Activity, Int>())
     /** Activity decor 被记住后，设置页同 Activity 叠层的偏好变化可以立即应用/还原。 */
     private val activeDecors = Collections.synchronizedMap(WeakHashMap<Activity, WeakReference<ViewGroup>>())
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -217,6 +219,7 @@ private class ChatImmersionRuntime(
             reapplyScheduled.clear()
             originalStatusBarColors.clear()
             originalLightStatusBar.clear()
+            sampledColors.clear()
         }
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) restoreAll.run()
         else mainHandler.post(restoreAll)
@@ -248,7 +251,14 @@ private class ChatImmersionRuntime(
         val hits = clearBars(activity, decor)
         // 真正的沉浸：状态栏与页面同色、标题栏加同色渐变遮罩，标题文字始终有底色，
         // 不是把栏清成透明让文字直接压在内容上。
-        val pageColor = pageBackgroundColor(activity, decor)
+        //
+        // 取色优先"真采样"：把 decor 在标题栏正下方渲染一行像素出来读。
+        // 之前的取色是"找面积最大的不透明背景视图"，但首页/联系人/设置页真正的可见底色
+        // 往往在更深一层的列表容器上（或由父容器叠出来的效果），于是状态栏取到的
+        // #ededed 与下面内容并不一致，表现为顶部一条明显不同的色带。
+        val pageColor = synchronized(sampledColors) { sampledColors[activity] }
+            ?: (sampleContentColor(activity, decor) ?: pageBackgroundColor(activity, decor))
+                .also { color -> synchronized(sampledColors) { sampledColors[activity] = color } }
         applyTitleScrim(activity, decor, pageColor)
         applyStatusBar(activity, pageColor)
         if (immersivePage) {
@@ -267,6 +277,68 @@ private class ChatImmersionRuntime(
                 "（#${Integer.toHexString(pageColor and 0xFFFFFF)}，取色=$colorSource）；页面背景层=" +
                 (if (immersivePage) "已透明（全局背景已开启）" else "保留（全局背景未开启）")
         )
+    }
+
+    /**
+     * 真采样：把 decor 在「标题栏底部下方几像素」处渲染成 1 行像素，直接读颜色。
+     *
+     * 为什么不用"面积最大的不透明背景视图"：首页/联系人/设置页的可见底色常常是
+     * 列表容器叠在父容器上的效果，最大面积的那个视图取到的颜色与真正显示出来的
+     * 颜色并不一致，结果状态栏/标题遮罩与下面内容之间出现一条色带。
+     *
+     * 成本控制：只画 4x1 的位图、并用 canvas.translate 把目标行移到 y=0，
+     * 由 Skia 按 clip 丢弃大部分绘制；每次 onResume 只做一次，失败即回退旧逻辑。
+     */
+    private fun sampleContentColor(activity: Activity, decor: ViewGroup): Int? {
+        return runCatching {
+            if (decor.width <= 0 || decor.height <= 0) return null
+            val decorLocation = IntArray(2)
+            decor.getLocationOnScreen(decorLocation)
+            val screenHeight = activity.resources.displayMetrics.heightPixels
+            val probe = titleBarBottomOnScreen(decor, screenHeight)?.plus(6)
+                ?: (decorLocation[1] + decor.statusBarHeightApprox() + 24)
+            val localY = probe - decorLocation[1]
+            if (localY <= 0 || localY >= decor.height) return null
+            val bitmap = android.graphics.Bitmap.createBitmap(
+                4, 1, android.graphics.Bitmap.Config.ARGB_8888
+            )
+            try {
+                val canvas = android.graphics.Canvas(bitmap)
+                canvas.translate(-(decor.width / 2f - 2f), -localY.toFloat())
+                decor.draw(canvas)
+                val color = bitmap.getPixel(2, 0)
+                if (Color.alpha(color) < 0xF0) return null
+                colorSource = "pixel@${localY}"
+                color
+            } finally {
+                bitmap.recycle()
+            }
+        }.getOrNull()
+    }
+
+    /** 找到标题栏容器的屏幕底部 y；找不到返回 null。 */
+    private fun titleBarBottomOnScreen(decor: ViewGroup, screenHeight: Int): Int? {
+        if (screenHeight <= 0) return null
+        val location = IntArray(2)
+        var bottom: Int? = null
+        traverse(decor) { view ->
+            if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return@traverse
+            view.getLocationOnScreen(location)
+            val top = location[1]
+            val viewBottom = top + view.height
+            if (ThemeSurfacePolicy.classifyChatBar(view.javaClass.name, top, viewBottom, screenHeight)
+                != ThemeSurfacePolicy.KIND_TITLE_BAR
+            ) return@traverse
+            if (bottom == null || viewBottom > bottom!!) bottom = viewBottom
+        }
+        return bottom
+    }
+
+    /** 状态栏高度（拿不到就按 0 处理）。 */
+    private fun View.statusBarHeightApprox(): Int {
+        val resources = context?.resources ?: return 0
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else 0
     }
 
     /**
@@ -527,6 +599,8 @@ private class ChatImmersionRuntime(
 
     private fun restore(activity: Activity, decor: ViewGroup) {
         restoreStatusBar(activity)
+        // 记住的采样色只在本次停留期间有效：页面可能换了主题/背景，下次进来要重新采。
+        synchronized(sampledColors) { sampledColors.remove(activity) }
         val listener = synchronized(layoutListeners) { layoutListeners.remove(decor)?.get() }
         if (listener != null) {
             runCatching { decor.viewTreeObserver.removeOnGlobalLayoutListener(listener) }
