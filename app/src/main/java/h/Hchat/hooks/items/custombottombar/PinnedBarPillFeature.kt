@@ -191,19 +191,33 @@ private class PinnedBarPillRuntime(
             restoreAll()
             return
         }
+        // 先注册布局监听，再做其它判断：底栏和折叠条都是在页面加载后陆续 inflate
+        // 出来的，第一次 apply 很可能还没它们；只有挂上监听才有"等下再来一次"的机会。
+        // 之前把注册放在 height<=0 的 return 之后，导致第一次遇到未测量的底栏就永久放弃，
+        // 胶囊化完全失效。
+        ensureLayoutListener(activity, decor)
         val bar = decor.findViewWithTag<View>(CustomBottomBarFeature.FLOATING_BOTTOM_BAR_TAG)
         if (bar == null) {
             // 只有开启悬浮底栏时才需要胶囊化；否则保持微信原样。
+            diagnoseOnce(activity, "未找到悬浮底栏（需要开启悬浮底栏）")
             restoreAll()
             return
         }
         // 底栏刚挂上还没测量（height=0）时算出的上浮偏移是错的，会顶到屏幕底部。
-        // 等下一次布局回调再处理，避免“折叠条跑到最下面”。
+        // 这里直接返回即可——上面的布局监听会在测量完成后再次调用 apply。
         if (bar.height <= 0) return
-        val label = findPinnedLabel(decor, bar) ?: return
+        val label = findPinnedLabel(decor, bar) ?: run {
+            diagnoseOnce(activity, "未找到「置顶聊天」折叠条文案")
+            return
+        }
         val container = findPillContainer(label, decor)
         stylePill(container, label, bar)
-        ensureLayoutListener(activity, decor)
+    }
+
+    /** 胶囊化没生效时说明卡在哪一步（每个页面只记一次，避免刷屏）。 */
+    private fun diagnoseOnce(activity: Activity, reason: String) {
+        if (!diagnostics.add("skip:" + activity.javaClass.name)) return
+        logger("置顶折叠条：${activity.javaClass.simpleName} 跳过胶囊化 —— $reason", null)
     }
 
     /** 找含「置顶聊天」文案的 TextView，跳过模块自己注入的悬浮底栏子树。 */
