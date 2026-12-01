@@ -82,11 +82,15 @@ object AutoReplyRuntime {
     private val xiaozhiSockets = ConcurrentHashMap<String, XiaozhiSocketSession>()
     private val xiaozhiMcpBridgeRef = AtomicReference<XiaozhiMcpBridge?>()
     private val xiaozhiMcpToolCallTimes = ConcurrentHashMap<String, Long>()
+    /** 自己 wxid 的短期缓存：(wxid, 取样时刻)。 */
+    @Volatile private var selfWxIdSnapshot: Pair<String, Long>? = null
     private const val XIAOZHI_MCP_SESSION_TTL_MS = 10 * 60 * 1000L
     private const val XIAOZHI_MCP_RECONNECT_MS = 30_000L
     private const val XIAOZHI_MAX_VOICE_SEGMENTS_BEFORE_MERGE = 3
     /** 自动回复的去重/计数表入口上限（超出整表清空，过期项本就无效）。 */
     private const val AUTO_REPLY_STATE_LIMIT = 2048
+    /** 自己 wxid 的缓存有效期。 */
+    private const val SELF_WXID_TTL_MS = 60_000L
     /** 同时保留 AI 上下文的会话数上限；每段上下文是多轮文本，不能无限累积。 */
     private const val AI_HISTORY_TALKER_LIMIT = 64
     private val OGG_CRC_TABLE = IntArray(256) { index ->
@@ -225,6 +229,9 @@ object AutoReplyRuntime {
     }
 
     fun handleMessage(context: Context, message: WeChatMessageObserveApi.ObservedMessage) {
+        // 撤回通知、系统提示这类消息不可能触发自动回复，先挡掉再谈别的：
+        // 这个回调跑在消息观察线程上，之前一个撤回消息也要走完整判定，实测 29ms。
+        if (message.isRecalled()) return
         val settings = AutoReplySettings(context)
         if (!settings.isEnabled()) return
         if (shouldSkipMessage(message)) return
@@ -2150,10 +2157,25 @@ object AutoReplyRuntime {
 
     private fun shouldSkipMessage(message: WeChatMessageObserveApi.ObservedMessage): Boolean {
         if (message.isSend()) return true
-        val selfWxId = WeChatApis.contact().account()?.selfWxId().orEmpty()
+        val selfWxId = selfWxIdCached()
         if (selfWxId.isBlank()) return message.source != "message_db"
         return message.sender.equals(selfWxId, ignoreCase = true) ||
             message.getSendTalker().equals(selfWxId, ignoreCase = true)
+    }
+
+    /**
+     * 自己的 wxid 缓存 60 秒。
+     *
+     * 原来每条消息都要走一次 `WeChatApis.contact().account().selfWxId()`（反射 + 账号服务），
+     * 在消息线程上是可观的固定开销；账号在进程生命周期内不会变，缓存即可。
+     */
+    private fun selfWxIdCached(): String {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val cached = selfWxIdSnapshot
+        if (cached != null && now - cached.second < SELF_WXID_TTL_MS) return cached.first
+        val value = WeChatApis.contact().account()?.selfWxId().orEmpty()
+        if (value.isNotBlank()) selfWxIdSnapshot = value to now
+        return value
     }
 
     private fun includedTargetMatches(rule: AutoReplyRule, ctx: MessageContext): Boolean {

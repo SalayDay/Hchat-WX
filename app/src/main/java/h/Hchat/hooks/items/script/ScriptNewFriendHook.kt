@@ -34,9 +34,9 @@ object ScriptNewFriendHook {
                 handleMessage(ScriptMessageBean(message))
             }
         } else {
-            context.eventBus().subscribe(Events.MessageReceived::class.java) { event ->
+            context.eventBus().subscribe(Events.MessageReceived::class.java, { event ->
                 handleMessage(ScriptMessageBean(event))
-            }
+            }, 0, "script_new_friend")
         }
         installed = true
         return true

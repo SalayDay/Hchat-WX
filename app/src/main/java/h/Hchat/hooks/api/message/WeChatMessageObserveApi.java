@@ -449,8 +449,8 @@ public final class WeChatMessageObserveApi {
     public synchronized void install() {
         boolean usePbLayer = eventApi != null && eventApi.isAvailable();
         if (usePbLayer && !pbLayerActive) {
-            eventApi.subscribeMessage(this::onMessageReceived);
-            eventApi.subscribePat(this::onPatDetected);
+            eventApi.subscribeMessage(this::onMessageReceived, "message.observe");
+            eventApi.subscribePat(this::onPatDetected, "message.observe");
             pbLayerActive = true;
         }
         if (changeApi != null && changeApi.isAvailable() && !dbLayerActive) {

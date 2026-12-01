@@ -104,17 +104,35 @@ public final class WeChatMessageEventApi {
     }
 
     public EventBus.Subscription subscribeMessage(EventHandler<Events.MessageReceived> handler) {
-        return eventBus != null ? eventBus.subscribe(Events.MessageReceived.class, handler)
+        return subscribeMessage(handler, "message.api");
+    }
+
+    /**
+     * 带归属标签的订阅：慢 handler 日志靠这个标签定位，R8 之后类名不可读。
+     */
+    public EventBus.Subscription subscribeMessage(
+            EventHandler<Events.MessageReceived> handler, String owner) {
+        return eventBus != null ? eventBus.subscribe(Events.MessageReceived.class, handler, 0, owner)
                 : null;
     }
 
     public EventBus.Subscription subscribeRedPacket(EventHandler<Events.RedPacketDetected> handler) {
-        return eventBus != null ? eventBus.subscribe(Events.RedPacketDetected.class, handler)
+        return subscribeRedPacket(handler, "message.api");
+    }
+
+    public EventBus.Subscription subscribeRedPacket(
+            EventHandler<Events.RedPacketDetected> handler, String owner) {
+        return eventBus != null ? eventBus.subscribe(Events.RedPacketDetected.class, handler, 0, owner)
                 : null;
     }
 
     public EventBus.Subscription subscribePat(EventHandler<Events.PatDetected> handler) {
-        return eventBus != null ? eventBus.subscribe(Events.PatDetected.class, handler)
+        return subscribePat(handler, "message.api");
+    }
+
+    public EventBus.Subscription subscribePat(
+            EventHandler<Events.PatDetected> handler, String owner) {
+        return eventBus != null ? eventBus.subscribe(Events.PatDetected.class, handler, 0, owner)
                 : null;
     }
 
