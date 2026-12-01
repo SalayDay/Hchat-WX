@@ -97,7 +97,7 @@ object CustomNotificationRuntime {
     private const val EXTRA_REPLY_COMPLETION_TOKEN = "hchat_custom_notification_reply_completion_token"
     private const val MAX_MERGED_NOTIFICATION_LINES = 7
     /** 通知头像缓存上限：每项是一个 Bitmap，绝不能随联系人数量无限增长。 */
-    private const val AVATAR_CACHE_LIMIT = 64
+    private const val AVATAR_CACHE_LIMIT = 32
 
     private val installed = java.util.concurrent.atomic.AtomicBoolean(false)
     private val receiverRegistered = java.util.concurrent.atomic.AtomicBoolean(false)

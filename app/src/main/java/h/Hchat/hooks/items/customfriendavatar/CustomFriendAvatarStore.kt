@@ -21,8 +21,10 @@ object CustomFriendAvatarStore {
         val bitmap: Bitmap
     )
 
-    private const val MAX_CACHE_ENTRIES = 128
-    private const val MAX_CACHE_BYTES = 16L * 1024 * 1024
+    private const val MAX_CACHE_ENTRIES = 64
+    // 16MB 的位图缓存放在微信进程里代价偏高：进程越重越容易被系统 LMK 挑中。
+    // 缩到 8MB 仍能覆盖一屏列表的回滚，超出部分重新解码即可。
+    private const val MAX_CACHE_BYTES = 8L * 1024 * 1024
     private val cache = LinkedHashMap<String, CacheEntry>(16, 0.75f, true)
     private var cacheBytes = 0L
 

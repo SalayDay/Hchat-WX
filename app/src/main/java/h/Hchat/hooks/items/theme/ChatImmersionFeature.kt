@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.Window
+import android.widget.ProgressBar
 import io.github.libxposed.api.XposedInterface
 import h.Hchat.event.Events
 import h.Hchat.hooks.core.BaseFeature
@@ -348,6 +349,12 @@ private class ChatImmersionRuntime(
             if (ThemeSurfacePolicy.classifyChatBar(view.javaClass.name, top, bottom, screenHeight)
                 != ThemeSurfacePolicy.KIND_TITLE_BAR
             ) return@traverse
+            // 朋友圈/列表的「下拉刷新圈」通常就挂在这块顶栏容器里。给它铺一层不透明渐变，
+            // 刷新指示器就会被自己的背景盖住（表现为“刷新的圈被顶栏遮挡”）。
+            if (hostsRefreshIndicator(view)) {
+                logOnce("聊天沉浸式：${activity.javaClass.simpleName} 顶栏含下拉刷新指示器，跳过标题遮罩")
+                return@traverse
+            }
             val opaque = Color.argb(0xFF, Color.red(pageColor), Color.green(pageColor), Color.blue(pageColor))
             val fading = Color.argb(0x8C, Color.red(pageColor), Color.green(pageColor), Color.blue(pageColor))
             val scrim = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(opaque, fading))
@@ -357,6 +364,39 @@ private class ChatImmersionRuntime(
             }
             runCatching { view.background = scrim }
         }
+    }
+
+    /**
+     * 判断这块「顶栏」里是否挂着下拉刷新指示器。
+     *
+     * 朋友圈（SnsTimelineUI）和若干列表页把刷新圈放在顶栏容器内部；沉浸式为了连通
+     * 状态栏，会给顶栏铺一层不透明渐变、或把顶栏背景清透明。两种处理都会让刷新圈
+     * 被盖住（用户看到的就是“刷新的圈被顶栏遮挡”）。这类容器直接跳过即可。
+     */
+    private fun hostsRefreshIndicator(root: View): Boolean {
+        var found = false
+        fun scan(view: View, depth: Int) {
+            if (found || depth > 4) return
+            if (view is ProgressBar) {
+                found = true
+                return
+            }
+            val name = view.javaClass.name
+            if (name.contains("Refresh", ignoreCase = true) ||
+                name.contains("PullDown", ignoreCase = true)
+            ) {
+                found = true
+                return
+            }
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) {
+                    scan(view.getChildAt(index), depth + 1)
+                    if (found) return
+                }
+            }
+        }
+        scan(root, 0)
+        return found
     }
 
     /** 状态栏跟页面同色，并按底色深浅切换图标亮暗，避免白底白字。 */
@@ -423,6 +463,9 @@ private class ChatImmersionRuntime(
                 screenHeight
             )) {
                 ThemeSurfacePolicy.KIND_TITLE_BAR -> {
+                    // 同 applyTitleScrim：顶栏里挂着下拉刷新指示器时不要动它的背景，
+                    // 否则刷新圈会被清成与页面同色而看不见。
+                    if (hostsRefreshIndicator(view)) return@traverse
                     ThemeViewSurfaces.clearOpaqueBarContainers(
                         view,
                         originals,
