@@ -37,6 +37,16 @@ internal object ConversationGroupHomeProjection {
     private val installed = ConcurrentHashMap.newKeySet<Member>()
     private val legacyDepth = ThreadLocal<Int>()
     private val refreshers = Collections.synchronizedMap(WeakHashMap<Any, Refresh>())
+    /**
+     * 需要"等下次捕获到刷新入口再补一次刷新"的持有者 → 安装代次。
+     *
+     * 首页刷新入口（绑定通知 / 增量更新）不是随时都在调用：刚进页或标签刚切换时
+     * `refreshers` 可能还是空的。只打一句日志就放弃的话，用户切分组后首页不会重查，
+     * 必须等微信自己下次刷新才生效。所以这里把本次刷新登记为"待补"，
+     * 等下一次捕获到入口时立刻重放。
+     */
+    private val deferredRefreshers = WeakHashMap<Any, Installation>()
+    private var refreshOnNextCapture: Installation? = null
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var hiddenIds: () -> Set<String> = { emptySet() }
     @Volatile private var legacyStorage: WeakReference<Any>? = null
@@ -335,7 +345,65 @@ internal object ConversationGroupHomeProjection {
     private fun captureRefresh(installation: Installation, owner: Any?, refresh: Refresh): Boolean = synchronized(lifecycleLock) {
         if (!isActive(installation)) return false
         refreshers[owner] = refresh
+        // 之前再等接口没拿到刷新入口：现在拿到了，立刻补一次刷新。
+        val owner = owner ?: return false
+        val retryReady = canInvokeRefresh(owner, refresh)
+        val retry = retryReady &&
+            (deferredRefreshers[owner] == installation || refreshOnNextCapture == installation)
+        if (retryReady) deferredRefreshers.remove(owner, installation)
+        if (retryReady && refreshOnNextCapture == installation) refreshOnNextCapture = null
+        if (retry) refresh(installation)
         true
+    }
+
+    /** 检查当前捕获是否已有足够参数执行刷新，避免无效入口触发无限重试。 */
+    private fun canInvokeRefresh(owner: Any, refresh: Refresh): Boolean {
+        val types = refresh.method.parameterTypes
+        return when {
+            types.size == 2 -> true
+            types[0] == Integer.TYPE -> legacyStorage?.get()?.let(types[1]::isInstance) == true
+            else -> resolveModernRefreshArgument(owner, refresh) != null
+        }
+    }
+
+    /** 登记"这次刷新还没入口，等下次捕获到再补"。 */
+    private fun deferRefresh(installation: Installation, owner: Any) = synchronized(lifecycleLock) {
+        if (isActive(installation)) deferredRefreshers[owner] = installation
+    }
+
+    private fun claimRefresh(installation: Installation, owner: Any): Boolean = synchronized(lifecycleLock) {
+        if (!isActive(installation)) return@synchronized false
+        deferredRefreshers.remove(owner)
+        true
+    }
+
+    /**
+     * 解析现代刷新入口需要的原生列表参数。
+     *
+     * 优先从持有者自身的字段里拿（这是原生真正使用的那份列表）；拿不到再退回捕获时
+     * 记下的弱引用。都没有就返回 null，由调用方登记延迟重放。
+     */
+    private fun resolveModernRefreshArgument(owner: Any, refresh: Refresh): Any? {
+        val expected = refresh.method.parameterTypes[0]
+        var ownerHasField = false
+        var nativeList: Any? = null
+        var type: Class<*>? = owner.javaClass
+        while (type != null) {
+            KavaReflector.declaredFields(type).forEach { field ->
+                if (!Modifier.isStatic(field.modifiers) && field.type == expected) {
+                    ownerHasField = true
+                    val value = KavaReflector.readField(field, owner) ?: return@forEach
+                    check(nativeList == null || nativeList === value) { "首页对象存在多个不同的原生列表" }
+                    nativeList = value
+                }
+            }
+            type = type.superclass
+        }
+        // owner 可能声明了原生列表字段但当前字段值还没填充（例如容器刚创建时）。
+        // 这种情况不能仅因为“字段存在”就放弃捕获时的参数：WeakReference 指向的正是
+        // 微信刚传给 binding/update 的有效列表。优先用 owner 当前值，取不到或类型不符再退回捕获值。
+        return nativeList?.takeIf(expected::isInstance)
+            ?: refresh.argument?.get()?.takeIf(expected::isInstance)
     }
 
     private fun requestTabRefresh(installation: Installation): Unit = synchronized(lifecycleLock) {
@@ -374,25 +442,40 @@ internal object ConversationGroupHomeProjection {
                     if (refreshTask !== this || !isActive(installation)) return
                     refreshTask = null
                     refreshPending.set(false)
-                    synchronized(refreshers) { refreshers.entries.map { it.key to it.value } }
+                    synchronized(refreshers) { refreshers.entries.map { it.key to it.value } }.also {
+                        // 一个入口都没有：等下次捕获到再补，别再"打条日志就算了"。
+                        if (it.isEmpty()) refreshOnNextCapture = installation
+                    }
                 }
                 current.forEach { (owner, refresh) ->
                     if (!isActive(installation)) return
                     runCatching {
                         val types = refresh.method.parameterTypes
-                        when {
-                            types.size == 2 -> KavaReflector.invokeOrThrow(refresh.method, owner, 5, "")
-                            types[0] == Integer.TYPE -> legacyStorage?.get()?.takeIf(types[1]::isInstance)?.let {
-                                KavaReflector.invokeOrThrow(refresh.method, owner, 5, it, "")
+                        val arguments = when {
+                            types.size == 2 -> arrayOf<Any>(5, "")
+                            types[0] == Integer.TYPE -> {
+                                val storage = legacyStorage?.get()?.takeIf(types[1]::isInstance)
+                                if (storage == null) {
+                                    deferRefresh(installation, owner)
+                                    return@runCatching
+                                }
+                                arrayOf(5, storage, "")
                             }
-                            else -> refresh.argument?.get()?.let {
-                                KavaReflector.invokeOrThrow(refresh.method, owner, it, 5, "")
+                            else -> {
+                                val argument = resolveModernRefreshArgument(owner, refresh)
+                                if (argument == null) {
+                                    deferRefresh(installation, owner)
+                                    return@runCatching
+                                }
+                                arrayOf(argument, 5, "")
                             }
                         }
+                        if (!claimRefresh(installation, owner)) return@runCatching
+                        KavaReflector.invokeOrThrow(refresh.method, owner, *arguments)
                     }.onFailure { HLog.e("$TAG 刷新首页投影失败", it) }
                 }
                 if (current.isEmpty() && refreshLogs.incrementAndGet() <= 2) {
-                    HLog.e("$TAG 没有可用的刷新入口，标签切换不会重查首页（投影只在下次原生刷新时生效）")
+                    HLog.e("$TAG 暂未捕获到刷新入口，已登记延迟重放（下次原生刷新时立即生效）")
                 }
             }
         }
@@ -407,6 +490,8 @@ internal object ConversationGroupHomeProjection {
         lifecycleGeneration++
         installed.clear()
         refreshers.clear()
+        deferredRefreshers.clear()
+        refreshOnNextCapture = null
         legacyStorage = null
         hiddenIds = { emptySet() }
         tabFilter = { null }
