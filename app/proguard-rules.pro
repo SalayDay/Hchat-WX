@@ -1,6 +1,10 @@
 # DexKit
 -keep class org.luckypray.dexkit.DexKitBridge { *; }
 
+# 事件类名会出现在「事件处理偏慢」等运行时诊断里。混淆后只能看到 rb1/mb1 这类名字，
+# 排查时无法判断是哪个事件；-keepnames 只保留名字、不阻止裁剪与优化，体积代价可忽略。
+-keepnames class h.Hchat.event.Events$* { *; }
+
 # 日志与配置核心：HLog 是 Java 类，Kotlin 侧（设置页/日志页/各 Feature）通过静态方法
 # 读写 captureEnabled / CAPTURE 等静态字段。整类 keep，保证字段与方法不被 R8 改名/删除，
 # 多线程读写语义不被优化破坏（否则表现为「抓不到日志」「开关不生效」）。

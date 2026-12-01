@@ -59,7 +59,7 @@ public final class EventBus {
             try {
                 ASYNC_EXECUTOR.execute(() -> {
                     for (HandlerEntry<?> entry : snapshot) {
-                        dispatch(payload, entry.handler);
+                        dispatch(payload, entry);
                     }
                 });
                 submitted = true;
@@ -69,7 +69,7 @@ public final class EventBus {
             if (submitted) return;
         }
         for (HandlerEntry<?> entry : entries) {
-            dispatch(event, entry.handler);
+            dispatch(event, entry);
         }
     }
 
@@ -93,8 +93,24 @@ public final class EventBus {
      * @return Subscription，用于后续取消订阅
      */
     public <E> Subscription subscribe(Class<E> eventType, EventHandler<E> handler, int priority) {
+        return subscribe(eventType, handler, priority, "");
+    }
+
+    /**
+     * 订阅事件，并登记一个**可读的归属标签**（通常是 featureId）。
+     *
+     * 慢 handler 日志需要能直接看出是谁：release 经 R8 后类名、lambda 类名、捕获字段类型
+     * 全是混淆的（曾出现 `owner=z46` 这种无法定位的输出）。订阅时由调用方给出标签，
+     * 诊断就不依赖混淆名了。
+     */
+    public <E> Subscription subscribe(
+            Class<E> eventType,
+            EventHandler<E> handler,
+            int priority,
+            String owner
+    ) {
         if (eventType == null || handler == null) return Subscription.EMPTY;
-        HandlerEntry<E> entry = new HandlerEntry<>(handler, priority);
+        HandlerEntry<E> entry = new HandlerEntry<>(handler, priority, owner);
         CopyOnWriteArrayList<HandlerEntry<?>> list =
                 handlers.computeIfAbsent(eventType, k -> new CopyOnWriteArrayList<>());
         // 按优先级降序插入
@@ -155,8 +171,9 @@ public final class EventBus {
         }
     }
 
-    private <E> void dispatch(E event, EventHandler<?> rawHandler) {
+    private <E> void dispatch(E event, HandlerEntry<?> entry) {
         long started = android.os.SystemClock.elapsedRealtime();
+        EventHandler<?> rawHandler = entry.handler;
         try {
             @SuppressWarnings("unchecked")
             EventHandler<E> handler = (EventHandler<E>) rawHandler;
@@ -164,7 +181,7 @@ public final class EventBus {
         } catch (Throwable e) {
             logHandlerError(event.getClass(), rawHandler, e);
         } finally {
-            reportSlowHandler(event.getClass(), rawHandler, started);
+            reportSlowHandler(event.getClass(), entry, started);
         }
     }
 
@@ -176,7 +193,7 @@ public final class EventBus {
      * 时对不上号的情况）。因此这里同时输出完整类名、父类名和实现的接口；lambda 的接口
      * 通常是订阅接口本身（如 EventHandler），配合事件类型就能缩小到具体功能。
      */
-    private void reportSlowHandler(Class<?> eventType, EventHandler<?> handler, long started) {
+    private void reportSlowHandler(Class<?> eventType, HandlerEntry<?> entry, long started) {
         try {
             long elapsed = android.os.SystemClock.elapsedRealtime() - started;
             if (elapsed < SLOW_HANDLER_MS) return;
@@ -184,24 +201,26 @@ public final class EventBus {
             Long previous = slowHandlerLogs.get(eventType);
             if (previous != null && now - previous < 10_000L) return;
             slowHandlerLogs.put(eventType, now);
+            EventHandler<?> handler = entry.handler;
             StringBuilder detail = new StringBuilder(192);
             detail.append(" 事件处理偏慢: ").append(eventType.getSimpleName())
-                    .append(" handler=").append(handler.getClass().getSimpleName())
-                    .append(" name=").append(handler.getClass().getName())
-                    .append(" super=").append(handler.getClass().getSuperclass() == null
-                            ? "-" : handler.getClass().getSuperclass().getSimpleName())
+                    // 优先用订阅时登记的标签：R8 之后类名/字段类型都会被混淆，
+                    // 只有调用方给的标签（featureId）稳定可读。
+                    .append(" owner=").append(entry.owner.isEmpty() ? "unknown" : entry.owner)
+                    .append(" handler=").append(handler.getClass().getName())
                     .append(" 耗时=").append(elapsed).append("ms");
-            Class<?>[] interfaces = handler.getClass().getInterfaces();
-            if (interfaces != null && interfaces.length > 0) {
-                detail.append(" impl=");
-                for (int i = 0; i < interfaces.length; i++) {
-                    if (i > 0) detail.append(',');
-                    detail.append(interfaces[i].getSimpleName());
+            if (entry.owner.isEmpty()) {
+                // 没登记标签时才退回混淆名与捕获字段，至少留一点线索。
+                Class<?>[] interfaces = handler.getClass().getInterfaces();
+                if (interfaces != null && interfaces.length > 0) {
+                    detail.append(" impl=");
+                    for (int i = 0; i < interfaces.length; i++) {
+                        if (i > 0) detail.append(',');
+                        detail.append(interfaces[i].getSimpleName());
+                    }
                 }
+                detail.append(" captured=").append(describeCapturedOwner(handler));
             }
-            // R8 会把多个 lambda 合并成一个类，接口信息不足以定位。lambda 一定捕获了
-            // 它的持有者（外层的 Feature/Runtime 对象），把捕获字段的类型打出来即可确认归属。
-            detail.append(" owner=").append(describeCapturedOwner(handler));
             h.Hchat.utils.HLog.e(TAG + detail);
         } catch (Throwable ignored) {
             // 诊断不得影响事件派发。
@@ -242,10 +261,13 @@ public final class EventBus {
     private static final class HandlerEntry<E> {
         final EventHandler<E> handler;
         final int priority;
+        /** 可读归属标签（通常是 featureId）；空串表示调用方没登记。 */
+        final String owner;
 
-        HandlerEntry(EventHandler<E> handler, int priority) {
+        HandlerEntry(EventHandler<E> handler, int priority, String owner) {
             this.handler = handler;
             this.priority = priority;
+            this.owner = owner == null ? "" : owner;
         }
     }
 

@@ -262,6 +262,10 @@ public class RedPacketHooker {
 
     private void handleObservedMessage(WeChatMessageObserveApi.ObservedMessage message) {
         if (message == null || !message.isRedPacket()) return;
+        // 抢红包没开时直接返回：下面要反复解析 XML（nativeurl/fromusername/独占收款人
+        // 各解析一两遍），这些开销在 Hchat-EventDispatch 线程上实测能到 20ms+，
+        // 白占线程会拖慢后续消息事件。
+        if (!settings.isEnabled()) return;
         String nativeUrl = message.nativeUrl;
         String xml = !TextUtils.isEmpty(message.xml) ? message.xml : message.content;
         if (TextUtils.isEmpty(nativeUrl)) {

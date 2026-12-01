@@ -91,7 +91,10 @@ abstract class BaseFeature : Feature {
         priority: Int
     ): EventBus.Subscription {
         val currentContext = context ?: return EventBus.Subscription.empty()
-        val subscription = currentContext.eventBus().subscribe(eventType, handler, priority)
+        // 带上 featureId 作为归属标签：release 混淆后类名不可读，慢 handler 日志
+        // 只有靠这个标签才能定位到具体功能。
+        val subscription = currentContext.eventBus()
+            .subscribe(eventType, handler, priority, featureId())
         subscriptions.add(subscription)
         return subscription
     }
