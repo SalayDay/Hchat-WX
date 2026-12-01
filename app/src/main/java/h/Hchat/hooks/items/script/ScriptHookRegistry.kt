@@ -68,6 +68,32 @@ internal object ScriptHookRegistry {
         return token
     }
 
+    /**
+     * 安装一个**由 Java 侧构造**的 Hooker（供旧脚本 API 兼容层使用）。
+     *
+     * 与 [install] 的区别：回调不是脚本函数名，而是一个已经翻译好的原生拦截器；
+     * 句柄照样按 pluginId 记账，插件卸载/重载时统一回收。
+     */
+    fun installHooker(
+        pluginId: String?,
+        executable: Executable,
+        hooker: Hooker,
+        label: String
+    ): Long {
+        val owner = pluginId?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("脚本 Hook 缺少插件 ID")
+        val handle = HookRegistry.get().hook(executable, hooker)
+        val token = nextToken.getAndIncrement()
+        installed[token] = InstalledHook(token, owner, label, executable, handle)
+        pluginTokens.compute(owner) { _, current ->
+            (current ?: Collections.synchronizedSet(LinkedHashSet())).apply { add(token) }
+        }
+        HLog.boot(
+            "$TAG $LABEL 已安装: plugin=$owner #$label -> ${executable.toGenericString()}（兼容模式）"
+        )
+        return token
+    }
+
     /** 取消一个 Hook；token 只在本插件范围内有效。 */
     fun unhook(pluginId: String?, token: Any?): Boolean {
         val id = when (token) {

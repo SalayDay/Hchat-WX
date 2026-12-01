@@ -1808,6 +1808,9 @@ object ScriptPluginRuntime {
                 }
             }
             addClassLoader(currentBridge.classLoader)
+            // 旧脚本兼容类（de.robv.android.xposed.*）在模块自己的包里，
+            // 宿主 ClassLoader 看不到，必须额外注册模块 ClassLoader 才能被脚本解析。
+            runCatching { addClassLoader(h.Hchat.hooks.items.script.legacy.ScriptLegacyHookCompat::class.java.classLoader) }
             set("context", currentBridge.hostContext)
             set("hostContext", currentBridge.hostContext)
             set("classLoader", currentBridge.classLoader)
@@ -1886,6 +1889,8 @@ object ScriptPluginRuntime {
                 import android.view.View;
                 import me.hd.wauxv.data.bean.MsgInfoBean;
                 import me.hd.wauxv.plugin.api.callback.PluginCallBack;
+                import de.robv.android.xposed.XC_MethodHook;
+                import de.robv.android.xposed.XposedBridge;
                 import me.yun.silk.AacCodec;
                 import me.yun.silk.SilkCodec;
                 import me.yun.silk.utils.Conversion;
@@ -1950,6 +1955,9 @@ object ScriptPluginRuntime {
                 Object hook(Member member, String functionName) { return bridge.hook(pluginId, member, functionName); }
                 Object hook(Member member, String functionName, int priority) { return bridge.hook(pluginId, member, functionName, priority); }
                 void unhook(Object token) { bridge.unhook(pluginId, token); }
+                Object hookBefore(Member member, Consumer callback) { return bridge.hookBefore(pluginId, member, callback); }
+                Object hookAfter(Member member, Consumer callback) { return bridge.hookAfter(pluginId, member, callback); }
+                Object hookReplace(Member member, Function callback) { return bridge.hookReplace(pluginId, member, callback); }
                 void reloadPlugin() { __hchat_runtime.reloadPluginAsync(hostContext, pluginId); }
                 String compileSnapshot(String path) { return __hchat_runtime.compileSnapshot(pluginId, pluginDirFile, __hchat_interpreter, path); }
                 Object evalSnapshot(String path) { return __hchat_runtime.evalSnapshot(pluginId, pluginDirFile, __hchat_interpreter, path); }

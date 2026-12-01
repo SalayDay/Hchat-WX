@@ -552,6 +552,35 @@ class ScriptPluginBridge internal constructor(
         ScriptHookRegistry.unhook(pluginId, token)
     }
 
+    // ============ 旧脚本 Hook API 兼容（仅供插件脚本，模块自身不用） ============
+
+    /**
+     * 旧 API `hookBefore(member, Consumer)`。
+     *
+     * 模块自身的 Hook 一律走 [hook]（API 102 interceptor）；这三个方法只为了让历史插件脚本
+     * 不必改写就能继续工作，语义见 [h.Hchat.hooks.items.script.legacy.ScriptLegacyHookCompat]。
+     */
+    fun hookBefore(pluginId: String?, member: Member?, callback: Any?): Long =
+        h.Hchat.hooks.items.script.legacy.ScriptLegacyHookCompat.hookBefore(
+            pluginId,
+            member,
+            callback as? java.util.function.Consumer<Any?>
+        )
+
+    fun hookAfter(pluginId: String?, member: Member?, callback: Any?): Long =
+        h.Hchat.hooks.items.script.legacy.ScriptLegacyHookCompat.hookAfter(
+            pluginId,
+            member,
+            callback as? java.util.function.Consumer<Any?>
+        )
+
+    fun hookReplace(pluginId: String?, member: Member?, callback: Any?): Long =
+        h.Hchat.hooks.items.script.legacy.ScriptLegacyHookCompat.hookReplace(
+            pluginId,
+            member,
+            callback as? java.util.function.Function<Any?, Any?>
+        )
+
     fun unhookPlugin(pluginId: String?) {
         if (pluginId.isNullOrBlank()) return
         pluginDialogCallbacks.remove(pluginId)?.let { callbacks ->

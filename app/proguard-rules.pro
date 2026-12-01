@@ -5,6 +5,11 @@
 # 排查时无法判断是哪个事件；-keepnames 只保留名字、不阻止裁剪与优化，体积代价可忽略。
 -keepnames class h.Hchat.event.Events$* { *; }
 
+# 旧脚本插件兼容类型：脚本会按这两个完整类名做类型声明与强转
+# （(XC_MethodHook.MethodHookParam) value、XposedBridge.log(...)），
+# 被 R8 改名或裁掉就会变回 "undefined variable or class name"。
+-keep class de.robv.android.xposed.** { *; }
+
 # 日志与配置核心：HLog 是 Java 类，Kotlin 侧（设置页/日志页/各 Feature）通过静态方法
 # 读写 captureEnabled / CAPTURE 等静态字段。整类 keep，保证字段与方法不被 R8 改名/删除，
 # 多线程读写语义不被优化破坏（否则表现为「抓不到日志」「开关不生效」）。
