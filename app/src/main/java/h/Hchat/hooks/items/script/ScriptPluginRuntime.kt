@@ -1689,10 +1689,46 @@ object ScriptPluginRuntime {
             if (!hasHandleMsgCallbacks()) ScriptMessageHook.clearPendingMessages()
             updateProtobufPacketListener()
             currentBridge.unhookPlugin(plugin.id)
-            h.Hchat.utils.HLog.e("$TAG 插件加载失败: ${plugin.name} ${it.message}", it)
-            writePluginLoadError(plugin, it)
+            val failure = it
+            h.Hchat.utils.HLog.e(
+                "$TAG 插件加载失败: ${plugin.name} ${failure.message}" +
+                    migrationHint(failure),
+                failure
+            )
+            writePluginLoadError(plugin, failure)
             notifyPluginCatalogChanged()
         }
+    }
+
+    /**
+     * 把 BeanShell 的原始报错翻译成可操作的迁移提示。
+     *
+     * 插件作者看到的原始信息是 `Attempt to resolve method: hookAfter() on undefined variable
+     * or class name: hookAfter` 或 `invalid unicode escape`，前者完全看不出是"旧 Hook API 已移除"，
+     * 后者也看不出该改成真实字符。这里只补充提示，不吞掉原始异常。
+     */
+    private fun migrationHint(throwable: Throwable): String {
+        val text = buildString {
+            append(throwable.message.orEmpty())
+            var cause: Throwable? = throwable.cause
+            var guard = 0
+            while (cause != null && guard++ < 4) {
+                append(' ').append(cause.message.orEmpty())
+                cause = cause.cause
+            }
+        }
+        val hints = ArrayList<String>(2)
+        if (text.contains("hookAfter") || text.contains("hookBefore") ||
+            text.contains("hookReplace") || text.contains("MethodHookParam")
+        ) {
+            hints += "旧 Hook API 已移除：改用 hook(member, \"函数名\") + " +
+                "Object 函数名(ScriptHookChain chain)，before 逻辑写在 chain.proceed() 之前、" +
+                "after 逻辑写在之后（见 SCRIPT_PLUGIN_API.md 的“从旧脚本迁移”）"
+        }
+        if (text.contains("invalid unicode escape") || text.contains("illegal unicode escape")) {
+            hints += "脚本里不要用 Unicode 转义写字符：直接写真实字符（如 emoji 本身）即可"
+        }
+        return if (hints.isEmpty()) "" else hints.joinToString("；", prefix = " | 修复提示：")
     }
 
     @Synchronized
@@ -2375,6 +2411,9 @@ object ScriptPluginRuntime {
                 buildString {
                     append('[').append(time).append("] ERROR 插件加载失败")
                     append('\n').append(throwable::class.java.name).append(": ").append(throwable.message.orEmpty())
+                    // 把迁移提示一并写进插件目录的 log.txt：用户排查时看的是这个文件。
+                    val hint = migrationHint(throwable)
+                    if (hint.isNotEmpty()) append('\n').append(hint.removePrefix(" | "))
                     append('\n')
                 }
             )
