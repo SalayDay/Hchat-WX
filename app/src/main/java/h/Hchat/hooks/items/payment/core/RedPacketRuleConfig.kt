@@ -600,11 +600,15 @@ private fun RedPacketRuleTemplate.toEffective(name: String, legacy: RedPacketEff
         randomMinMs = randomMinMs,
         randomMaxMs = randomMaxMs,
         skipSelf = skipSelf,
-        listMode = 0,
-        whitelist = "",
-        blacklist = "",
-        keywordMode = keywordMode,
-        keywords = keywords,
+        // 模板没配置的项要继承全局设置。
+        // 原来这里把名单硬编码成 0/空串，导致「启用模板后白名单/黑名单整体失效」；
+        // 关键词同理：用户在全局里设了关键字、模板里留空，过滤器读到的就是空串，
+        // 于是 keywordMode=0 → 关键字过滤看起来完全不生效。
+        listMode = if (listMode == 0 && whitelist.isBlank() && blacklist.isBlank()) legacy.listMode else listMode,
+        whitelist = whitelist.ifBlank { legacy.whitelist },
+        blacklist = blacklist.ifBlank { legacy.blacklist },
+        keywordMode = if (keywordMode == 0 && keywords.isBlank()) legacy.keywordMode else keywordMode,
+        keywords = keywords.ifBlank { legacy.keywords },
         quietEnabled = quietEnabled,
         quietStartSecond = quietStartSecond,
         quietEndSecond = quietEndSecond,
