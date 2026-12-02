@@ -10,10 +10,12 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CACHE = Path.home() / '.gradle/caches/modules-2/files-2.1'
+CACHE = Path(os.environ.get('GRADLE_USER_HOME', Path.home() / '.gradle')) / 'caches/modules-2/files-2.1'
+KOTLIN_VERSION = os.environ.get('DEXKIT_BUILD_KOTLIN_VERSION', '2.4.0')
+KOTLIN_REFLECT_VERSION = os.environ.get('DEXKIT_BUILD_REFLECT_VERSION', '2.3.20')
 SOURCE = ROOT / 'app/libs/dexkit-2.2.0-76551eb.aar'
 TARGET = ROOT / 'app/libs/dexkit-2.2.0-76551eb-idle.aar'
-WORK = Path(tempfile.mkdtemp(prefix='hchat-dexkit-idle-build-', dir=os.environ.get('TMPDIR', '/root/.hermes/cache/scratch')))
+WORK = Path(tempfile.mkdtemp(prefix='hchat-dexkit-idle-build-'))
 
 def jar(group, name, version):
     candidates = sorted((CACHE / group / name / version).glob(f'*/{name}-{version}.jar'))
@@ -24,11 +26,11 @@ def jar(group, name, version):
 def run(args):
     return subprocess.run([str(x) for x in args], cwd=ROOT, check=True, capture_output=True, text=True).stdout
 
-stdlib = jar('org.jetbrains.kotlin', 'kotlin-stdlib', '2.4.0')
+stdlib = jar('org.jetbrains.kotlin', 'kotlin-stdlib', KOTLIN_VERSION)
 annotations = jar('org.jetbrains', 'annotations', '13.0')
-compiler = [jar('org.jetbrains.kotlin', 'kotlin-compiler-embeddable', '2.4.0'), stdlib,
-            jar('org.jetbrains.kotlin', 'kotlin-reflect', '2.3.20'),
-            jar('org.jetbrains.kotlin', 'kotlin-script-runtime', '2.4.0'),
+compiler = [jar('org.jetbrains.kotlin', 'kotlin-compiler-embeddable', KOTLIN_VERSION), stdlib,
+            jar('org.jetbrains.kotlin', 'kotlin-reflect', KOTLIN_REFLECT_VERSION),
+            jar('org.jetbrains.kotlin', 'kotlin-script-runtime', KOTLIN_VERSION),
             jar('org.jetbrains.kotlinx', 'kotlinx-coroutines-core-jvm', '1.8.0'), annotations]
 flatbuffers = jar('com.google.flatbuffers', 'flatbuffers-java', '23.5.26')
 with zipfile.ZipFile(SOURCE) as archive:

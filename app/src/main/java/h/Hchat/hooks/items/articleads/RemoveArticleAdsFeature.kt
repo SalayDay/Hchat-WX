@@ -28,12 +28,17 @@ class RemoveArticleAdsFeature : BaseFeature() {
     override fun featureId() = ID
     override fun name() = "去除公众号文章内广告"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(object : SimpleFeatureSettingsProvider(
+    override fun settingsProviders(): List<FeatureSettingsProvider> = listOf(
+        object : SimpleFeatureSettingsProvider(
             ID, name(), "处理公众号文章中已识别的文中、文末和评论广告，保留正文和正常评论",
             FeatureSettingsProvider.CATEGORY_PRACTICAL
-        ) {})
-    }
+        ) {}
+    )
+
+    override fun isEnabled(context: FeatureContext): Boolean = context.configStore().getBoolean(
+        ID, KEY_ENABLE, DEFAULT_ENABLE
+    )
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         try {

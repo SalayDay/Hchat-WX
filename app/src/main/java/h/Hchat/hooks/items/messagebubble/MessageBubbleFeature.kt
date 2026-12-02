@@ -1,6 +1,7 @@
 package h.Hchat.hooks.items.messagebubble
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
@@ -18,9 +19,9 @@ import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
+import h.Hchat.hooks.items.messagetextcolor.MessageBindingMembers
 import h.Hchat.hooks.items.messagetextcolor.MessageTextColorSettings
 import h.Hchat.preferences.HchatStorage
-import h.Hchat.preferences.HotConfig
 import h.Hchat.utils.HLog
 import h.Hchat.utils.KavaReflector
 import org.luckypray.dexkit.query.FindMethod
@@ -38,9 +39,9 @@ class MessageBubbleFeature : BaseFeature() {
 
     override fun name(): String = "消息气泡"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MessageBubbleSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MessageBubbleSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         renderer = MessageBubbleRenderer(context)
@@ -63,21 +64,17 @@ private class MessageBubbleRenderer(
         MessageTextColorSettings.PREFS_NAME
     )
     private val methodPrefs = DexMethodCache.prefs(context.hostContext(), METHOD_CACHE_PREFS)
-
-    /**
-     * 开关的热路径缓存。
-     *
-     * 原来 [bubbleEnabled] 虽然名字看着像缓存，实际每次都读一遍 SharedPreferences
-     * （拼两次字符串 + ConcurrentHashMap 查表 + FastKV 取锁）。它挂在全局消息绑定
-     * 的 before/after 上，**每条消息各调一次**，聊天列表滚动时每屏几十次。
-     */
-    private val bubbleEnabledFlag: () -> Boolean = HotConfig.flag(
-        MessageBubbleFeature.ID,
-        MessageBubbleSettings.KEY_ENABLE,
-        MessageBubbleSettings.DEFAULT_ENABLE
-    ) {
-        prefs.getBoolean(MessageBubbleSettings.KEY_ENABLE, MessageBubbleSettings.DEFAULT_ENABLE)
+    @Volatile private var settings = BubbleSettings(false, false, false)
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == MessageBubbleSettings.KEY_ENABLE ||
+            key == MessageBubbleSettings.KEY_SEPARATE_DARK_MODE || key == MessageTextColorSettings.KEY_ENABLE
+        ) {
+            refreshSettings()
+        }
     }
+    private val members = MessageBindingMembers()
+    private val holderRootFieldMisses = ConcurrentHashMap.newKeySet<Class<*>>()
+    private val holderClickAreaFieldMisses = ConcurrentHashMap.newKeySet<Class<*>>()
     private val holderRootFieldCache = ConcurrentHashMap<Class<*>, Field>()
     private val holderClickAreaFieldCache = ConcurrentHashMap<Class<*>, Field>()
     private val holderViewFieldsCache = ConcurrentHashMap<Class<*>, List<Field>>()
@@ -92,14 +89,27 @@ private class MessageBubbleRenderer(
     }
     @Volatile private var adapterBindInstalled = false
 
+    init {
+        prefs.registerOnSharedPreferenceChangeListener(settingsListener)
+        textColorPrefs.registerOnSharedPreferenceChangeListener(settingsListener)
+        refreshSettings()
+    }
+
+    @Synchronized
+    private fun refreshSettings() {
+        settings = BubbleSettings(
+            prefs.getBoolean(MessageBubbleSettings.KEY_ENABLE, MessageBubbleSettings.DEFAULT_ENABLE),
+            prefs.getBoolean(MessageBubbleSettings.KEY_SEPARATE_DARK_MODE, MessageBubbleSettings.DEFAULT_SEPARATE_DARK_MODE),
+            textColorPrefs.getBoolean(MessageTextColorSettings.KEY_ENABLE, MessageTextColorSettings.DEFAULT_ENABLE)
+        )
+    }
+
     @Synchronized
     fun install(): Boolean {
         if (adapterBindInstalled) return true
-        if (prefs.getBoolean(MessageBubbleSettings.KEY_ENABLE, MessageBubbleSettings.DEFAULT_ENABLE)) {
-            val useDarkAssets = isDarkMode(context.hostContext()) && prefs.getBoolean(
-                MessageBubbleSettings.KEY_SEPARATE_DARK_MODE,
-                MessageBubbleSettings.DEFAULT_SEPARATE_DARK_MODE
-            )
+        val currentSettings = settings
+        if (currentSettings.enabled) {
+            val useDarkAssets = isDarkMode(context.hostContext()) && currentSettings.separateDark
             MessageBubbleStore.preload(context.hostContext(), useDarkAssets)
         }
         if (bubbleViewIds.isEmpty()) {
@@ -122,26 +132,27 @@ private class MessageBubbleRenderer(
 
     private class BubbleBindHook(private val owner: MessageBubbleRenderer) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
-            if (!owner.bubbleEnabled()) return chain.proceed()
-            val args = chain.args.toTypedArray()
-            val state = owner.captureBindState(args)
-            state.root?.let(owner::restoreBoundBubble)
+            if (!owner.settings.enabled) return chain.proceed()
+            val args = chain.args
+            val root = owner.findBindingRoot(args) ?: return chain.proceed()
+            val previousHolder = root.tag?.takeIf(owner::isNativeMessageHolder)
+            owner.restoreBoundBubble(root)
             val result = chain.proceed()
-            if (owner.bubbleEnabled()) {
-                val boundHolder = state.root?.tag?.takeIf(owner::isNativeMessageHolder) ?: state.nativeHolder
-                owner.applyBubble(args, state.copy(nativeHolder = boundHolder))
+            val settings = owner.settings
+            if (settings.enabled) {
+                val boundHolder = root.tag?.takeIf(owner::isNativeMessageHolder) ?: previousHolder
+                owner.applyBubble(args, root, boundHolder, settings)
             }
             return result
         }
     }
 
-    private fun bubbleEnabled(): Boolean = bubbleEnabledFlag()
-
-    private fun captureBindState(args: Array<Any?>?): BindState {
-        val holder = args?.firstOrNull { it != null && findRootView(it) != null }
-        val root = holder?.let(::findRootView)
-        val nativeHolder = root?.tag?.takeIf(::isNativeMessageHolder)
-        return BindState(root, nativeHolder)
+    private fun findBindingRoot(args: List<Any?>): View? {
+        for (candidate in args) {
+            if (candidate == null) continue
+            findRootView(candidate)?.let { return it }
+        }
+        return null
     }
 
     private fun restoreBoundBubble(root: View) {
@@ -152,8 +163,7 @@ private class MessageBubbleRenderer(
         root.setTag(R.id.hchat_message_bubble_target, null)
     }
 
-    private fun applyBubble(args: Array<Any?>?, state: BindState) {
-        val root = state.root ?: return
+    private fun applyBubble(args: List<Any?>, root: View, holder: Any?, settings: BubbleSettings) {
         val message = resolveNativeMessageFromArgs(args)
         val messageType = message?.let {
             parseInt(readMessageValue(it, "getType", "field_type", "type"))
@@ -177,7 +187,7 @@ private class MessageBubbleRenderer(
         }
         val targets = resolveBubbleTargets(
             root,
-            state.nativeHolder,
+            holder,
             messageType,
             isQuoteMessage,
             isGroupSolitaireMessage,
@@ -192,10 +202,7 @@ private class MessageBubbleRenderer(
             parseInt(readMessageValue(it, "getIsSend", "field_isSend", "isSend"))?.let { value -> value != 0 }
         }
         val darkMode = isDarkMode(root.context)
-        val separateDark = prefs.getBoolean(
-            MessageBubbleSettings.KEY_SEPARATE_DARK_MODE,
-            MessageBubbleSettings.DEFAULT_SEPARATE_DARK_MODE
-        )
+        val separateDark = settings.separateDark
         var kind = resolveBubbleKind(messageType, messageContent)
         val layoutDirection = if (kind == MessageBubbleKind.SYSTEM) {
             null
@@ -214,16 +221,14 @@ private class MessageBubbleRenderer(
         } else {
             messageOutgoing ?: layoutDirection ?: return
         }
-        val customTextColorActive = textColorPrefs.getBoolean(
-            MessageTextColorSettings.KEY_ENABLE,
-            MessageTextColorSettings.DEFAULT_ENABLE
-        ) && (messageType?.let(WeChatMessageTypes::isText) == true ||
-            messageType?.let(WeChatMessageTypes::isVoice) == true || isGroupSolitaireMessage ||
-            isQuoteMessage || isChatRecordMessage(messageType, messageContent) ||
-            (messageType != null && messageType in VOIP_MESSAGE_TYPES))
+        val customTextColorActive = settings.textColorEnabled &&
+            (messageType?.let(WeChatMessageTypes::isText) == true ||
+                messageType?.let(WeChatMessageTypes::isVoice) == true || isGroupSolitaireMessage ||
+                isQuoteMessage || isChatRecordMessage(messageType, messageContent) ||
+                (messageType != null && messageType in VOIP_MESSAGE_TYPES))
         val autoTextContrast = kind != MessageBubbleKind.GENERAL || !customTextColorActive
         val associatedTextTargets = if (messageType?.let(WeChatMessageTypes::isVoice) == true) {
-            resolveVoiceTextTargets(root, state.nativeHolder)
+            resolveVoiceTextTargets(root, holder)
         } else {
             emptyList()
         }
@@ -254,15 +259,12 @@ private class MessageBubbleRenderer(
         separateDark: Boolean
     ): DrawableChoice? {
         val useDark = darkMode && separateDark
-        val candidates = ArrayList<MessageBubbleSlot>()
-        fun addCandidate(candidateKind: MessageBubbleKind, candidateDark: Boolean) {
-            val slot = MessageBubbleSlot.resolve(candidateKind, outgoing, candidateDark)
-            if (slot !in candidates) candidates += slot
-        }
-        addCandidate(kind, useDark)
-        if (useDark) addCandidate(kind, false)
-        candidates.forEach { slot ->
-            MessageBubbleStore.createDrawable(context, slot)?.let { return DrawableChoice(it, slot) }
+        val preferred = MessageBubbleSlot.resolve(kind, outgoing, useDark)
+        MessageBubbleStore.createDrawable(context, preferred)?.let { return DrawableChoice(it, preferred) }
+        if (useDark) {
+            val lightFallback = MessageBubbleSlot.resolve(kind, outgoing, false)
+            MessageBubbleStore.createDrawable(context, lightFallback)
+                ?.let { return DrawableChoice(it, lightFallback) }
         }
         return null
     }
@@ -372,7 +374,7 @@ private class MessageBubbleRenderer(
                     ?.let { return listOf(it) }
             }
         }
-        val clickArea = findHolderView(holder, "clickArea", holderClickAreaFieldCache)
+        val clickArea = findHolderClickArea(holder)
             ?.takeIf { isBubbleCandidate(it, root) }
         if (clickArea != null) return listOf(clickArea)
 
@@ -491,14 +493,14 @@ private class MessageBubbleRenderer(
     }
 
     private fun readVisibleText(view: View): String {
-        val textView = KavaReflector.invokeMethod(view, "getWrappedTextView") as? TextView
+        val textView = members.invokeCompatible(view, "getWrappedTextView") as? TextView
             ?: view as? TextView
-        KavaReflector.invokeMethod(view, "a")
+        members.invokeCompatible(view, "a")
             ?.let { it as? CharSequence }
             ?.toString()
             ?.takeIf { it.isNotBlank() }
             ?.let { return it }
-        KavaReflector.readField(view, "x")
+        members.readField(view, "x")
             ?.let { it as? CharSequence }
             ?.toString()
             ?.takeIf { it.isNotBlank() }
@@ -568,24 +570,23 @@ private class MessageBubbleRenderer(
         return null
     }
 
-    private fun findHolderView(
-        holder: Any?,
-        fieldName: String,
-        cache: ConcurrentHashMap<Class<*>, Field>
-    ): View? {
+    private fun findHolderClickArea(holder: Any?): View? {
         holder ?: return null
-        cache[holder.javaClass]?.let { return KavaReflector.readField(it, holder) as? View }
-        var current: Class<*>? = holder.javaClass
+        val clazz = holder.javaClass
+        holderClickAreaFieldCache[clazz]?.let { return KavaReflector.readField(it, holder) as? View }
+        if (clazz in holderClickAreaFieldMisses) return null
+        var current: Class<*>? = clazz
         while (current != null && current != Any::class.java) {
             val field = KavaReflector.declaredFields(current).firstOrNull {
-                it.name == fieldName && View::class.java.isAssignableFrom(it.type)
+                it.name == "clickArea" && View::class.java.isAssignableFrom(it.type)
             }
             if (field != null) {
-                cache[holder.javaClass] = field
+                holderClickAreaFieldCache[clazz] = field
                 return KavaReflector.readField(field, holder) as? View
             }
             current = current.superclass
         }
+        holderClickAreaFieldMisses += clazz
         return null
     }
 
@@ -699,7 +700,7 @@ private class MessageBubbleRenderer(
     private fun textTarget(view: View): TextTarget? {
         val textView = when {
             isMessageNeatTextView(view) -> {
-                KavaReflector.invokeMethod(view, "getWrappedTextView") as? TextView
+                members.invokeCompatible(view, "getWrappedTextView") as? TextView
                     ?: view as? TextView
             }
             view is TextView -> view
@@ -742,7 +743,7 @@ private class MessageBubbleRenderer(
             target.textView.currentTextColor == state.appliedColor
         ) {
             if (isMessageNeatTextView(target.owner)) {
-                KavaReflector.invokeMethod(target.owner, "setTextColor", state.textColors.defaultColor)
+                members.invokeCompatible(target.owner, "setTextColor", state.textColors.defaultColor)
             }
             target.textView.setTextColor(state.textColors)
         }
@@ -758,7 +759,7 @@ private class MessageBubbleRenderer(
 
     private fun setTargetTextColor(target: TextTarget, color: Int) {
         if (isMessageNeatTextView(target.owner)) {
-            KavaReflector.invokeMethod(target.owner, "setTextColor", color)
+            members.invokeCompatible(target.owner, "setTextColor", color)
         }
         target.textView.setTextColor(color)
     }
@@ -819,8 +820,7 @@ private class MessageBubbleRenderer(
         view.invalidate()
     }
 
-    private fun resolveNativeMessageFromArgs(args: Array<Any?>?): Any? {
-        args ?: return null
+    private fun resolveNativeMessageFromArgs(args: List<Any?>): Any? {
         for (index in 1 until args.size) {
             resolveNativeMessage(args[index])?.let { return it }
         }
@@ -884,9 +884,7 @@ private class MessageBubbleRenderer(
     }
 
     private fun readMessageValue(source: Any, getter: String, fieldName: String, fallbackField: String): Any? {
-        KavaReflector.invoke(KavaReflector.findMethod(source.javaClass, getter), source)?.let { return it }
-        KavaReflector.readField(source, fieldName)?.let { return it }
-        return KavaReflector.readField(source, fallbackField)
+        return members.readValue(source, getter, fieldName, fallbackField)
     }
 
     private fun directionFromLayout(root: View, target: View): Boolean? {
@@ -912,12 +910,13 @@ private class MessageBubbleRenderer(
     }
 
     private fun findRootView(holder: Any): View? {
-        (KavaReflector.readField(holder, "itemView") as? View)?.let { return it }
+        (members.readField(holder, "itemView") as? View)?.let { return it }
         return KavaReflector.readField(findRootField(holder.javaClass), holder) as? View
     }
 
     private fun findRootField(clazz: Class<*>): Field? {
         holderRootFieldCache[clazz]?.let { return it }
+        if (clazz in holderRootFieldMisses) return null
         var current: Class<*>? = clazz
         while (current != null && current != Any::class.java) {
             val field = KavaReflector.declaredFields(current).firstOrNull {
@@ -929,6 +928,7 @@ private class MessageBubbleRenderer(
             }
             current = current.superclass
         }
+        holderRootFieldMisses += clazz
         return null
     }
 
@@ -1009,9 +1009,10 @@ private class MessageBubbleRenderer(
         val slot: MessageBubbleSlot
     )
 
-    private data class BindState(
-        val root: View?,
-        val nativeHolder: Any?
+    private data class BubbleSettings(
+        val enabled: Boolean,
+        val separateDark: Boolean,
+        val textColorEnabled: Boolean
     )
 
     private companion object {

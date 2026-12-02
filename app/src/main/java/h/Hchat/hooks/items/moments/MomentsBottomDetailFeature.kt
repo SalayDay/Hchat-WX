@@ -29,9 +29,9 @@ class MomentsBottomDetailFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈底部详情"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsBottomDetailSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsBottomDetailSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = MomentsBottomDetailRuntime(context, ::logFeatureError)

@@ -12,9 +12,9 @@ class AtAllNotificationBlockFeature : BaseFeature() {
 
     override fun name(): String = "屏蔽艾特所有人"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(AtAllNotificationBlockSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        AtAllNotificationBlockSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         CustomNotificationRuntime.install(context)

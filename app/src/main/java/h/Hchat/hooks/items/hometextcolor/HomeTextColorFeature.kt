@@ -50,9 +50,12 @@ class HomeTextColorFeature : BaseFeature() {
 
     override fun name(): String = "首页文字颜色"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(HomeTextColorSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(HomeTextColorSettingsProvider())
+
+    override fun isEnabled(context: FeatureContext): Boolean = HchatStorage.preferences(
+        context.hostContext(), HomeTextColorSettings.PREFS_NAME
+    ).getBoolean(HomeTextColorSettings.KEY_ENABLE, HomeTextColorSettings.DEFAULT_ENABLE)
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = HomeTextColorRuntime(context)
@@ -92,20 +95,23 @@ private class HomeTextColorRuntime(
     )
     private val installedConversationMethods = ConcurrentHashMap.newKeySet<Method>()
     private val trackedFixedViews = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
-    private val neatClassCache = ConcurrentHashMap<Class<*>, Boolean>()
-    private val noMeasuredClassCache = ConcurrentHashMap<Class<*>, Boolean>()
-    private val noMeasuredAccessCache = ConcurrentHashMap<Class<*>, NoMeasuredTextAccess>()
-    private val noMeasuredAccessMisses = ConcurrentHashMap.newKeySet<Class<*>>()
+    private val neatTextClass = KavaReflector.loadClass(
+        "com.tencent.neattextview.textview.view.NeatTextView", context.hostClassLoader()
+    )
+    private val mmNeatTextClass = KavaReflector.loadClass(
+        "com.tencent.mm.ui.widget.MMNeat7extView", context.hostClassLoader()
+    )
+    private val noMeasuredClass = KavaReflector.loadClass(NO_MEASURED_TEXT_VIEW, context.hostClassLoader())
+    private val wrappedTextMethod = KavaReflector.findMethodRecursive(neatTextClass, "getWrappedTextView")
+        ?: KavaReflector.findMethodRecursive(mmNeatTextClass, "getWrappedTextView")
+    private val neatTextMethod = KavaReflector.findMethodRecursive(neatTextClass, "a")
+        ?: KavaReflector.findMethodRecursive(mmNeatTextClass, "a")
+    private val neatColorMethod = KavaReflector.findMethodRecursive(neatTextClass, "setTextColor", Integer.TYPE)
+        ?: KavaReflector.findMethodRecursive(mmNeatTextClass, "setTextColor", Integer.TYPE)
+    private val noMeasuredAccess = noMeasuredClass?.let(::resolveNoMeasuredAccess)
     private val colorApplyFailures = ConcurrentHashMap.newKeySet<Class<*>>()
-    private val wrappedTextMethodCache = ConcurrentHashMap<Class<*>, Method>()
-    private val wrappedTextMethodMisses = ConcurrentHashMap.newKeySet<Class<*>>()
-    private val holderRootFieldCache = ConcurrentHashMap<Class<*>, Field>()
     private val viewResourceNameCache = ConcurrentHashMap<Int, String>()
     private val viewResourceNameMisses = ConcurrentHashMap.newKeySet<Int>()
-    private val neatTextMethodCache = ConcurrentHashMap<Class<*>, Method>()
-    private val neatTextMethodMisses = ConcurrentHashMap.newKeySet<Class<*>>()
-    private val neatColorMethodCache = ConcurrentHashMap<Class<*>, Method>()
-    private val neatColorMethodMisses = ConcurrentHashMap.newKeySet<Class<*>>()
     private val gradientCache = LruCache<GradientKey, LinearGradient>(GRADIENT_CACHE_SIZE)
     private val colorStateCache = LruCache<Int, ColorStateList>(COLOR_STATE_CACHE_SIZE)
 
@@ -504,7 +510,8 @@ private class HomeTextColorRuntime(
             runtimeKey,
             context.hostClassLoader(),
             CACHE_LAYOUT_INFLATER_FACTORY
-        )?.takeIf(::isLayoutInflaterFactoryMethod)?.let { return it }
+        )?.takeIf { isLayoutInflaterFactoryMethod(it) || isLayoutInflaterFactoryMethodByNames(it) }
+            ?.let { return it }
         DexMethodCache.clear(methodPrefs, runtimeKey, CACHE_LAYOUT_INFLATER_FACTORY)
         if (!allowDexSearch) return null
 
@@ -654,7 +661,7 @@ private class HomeTextColorRuntime(
 
     private fun applyFixedContactEntry(view: View) {
         val anchor = viewAnchor(view)
-        if (anchor !in FIXED_CONTACT_ENTRY_ANCHORS) return
+        if (!config.enabled || anchor !in FIXED_CONTACT_ENTRY_ANCHORS) return
         if (!isNeatTextView(view) && !isNoMeasuredTextView(view) && view !is TextView) return
         if (anchor in AMBIGUOUS_FIXED_CONTACT_ENTRY_ANCHORS) {
             view.post {
@@ -790,8 +797,9 @@ private class HomeTextColorRuntime(
 
     private fun installRecyclerAdapterHook(method: Method?, label: String): Boolean {
         if (method == null) return false
+        val holderField = findHolderRootField(method.parameterTypes[0]) ?: return false
         return runCatching {
-            HookRegistry.get().hook(method, RecyclerRowHook(this), XposedInterface.PRIORITY_HIGHEST)
+            HookRegistry.get().hook(method, RecyclerRowHook(this, holderField), XposedInterface.PRIORITY_HIGHEST)
             true
         }.getOrElse {
             HLog.e("$TAG 安装 WxRecyclerAdapter $label 绑定 Hook 失败: ${it.message}", it)
@@ -799,22 +807,18 @@ private class HomeTextColorRuntime(
         }
     }
 
-    private fun findRootView(holder: Any?): View? {
-        if (holder == null) return null
-        (KavaReflector.readField(holder, "itemView") as? View)?.let { return it }
-        val field = holderRootFieldCache[holder.javaClass] ?: run {
-            var current: Class<*>? = holder.javaClass
-            var found: Field? = null
-            while (current != null && current != Any::class.java) {
-                found = KavaReflector.declaredFields(current).firstOrNull {
-                    it.name == "itemView" || it.type == View::class.java
-                }
-                if (found != null) break
-                current = current.superclass
-            }
-            found?.also { holderRootFieldCache.putIfAbsent(holder.javaClass, it) }
+    private fun findHolderRootField(holderClass: Class<*>): Field? {
+        KavaReflector.findFieldRecursive(holderClass, "itemView")
+            ?.takeIf { View::class.java.isAssignableFrom(it.type) && !Modifier.isStatic(it.modifiers) }
+            ?.let { return it }
+        var current: Class<*>? = holderClass
+        while (current != null && current != Any::class.java) {
+            KavaReflector.declaredFields(current).singleOrNull {
+                it.type == View::class.java && !Modifier.isStatic(it.modifiers)
+            }?.let { return it }
+            current = current.superclass
         }
-        return field?.let { KavaReflector.readField(it, holder) as? View }
+        return null
     }
 
     private fun resolveRecyclerRowKind(row: View): RowKind? {
@@ -1299,36 +1303,18 @@ private class HomeTextColorRuntime(
 
     private fun targetTextView(view: View): TextView? {
         if (!isNeatTextView(view)) return view as? TextView
-        val clazz = view.javaClass
-        val method = wrappedTextMethodCache[clazz] ?: run {
-            if (wrappedTextMethodMisses.contains(clazz)) return view as? TextView
-            KavaReflector.findCompatibleMethod(clazz, "getWrappedTextView")?.also {
-                wrappedTextMethodCache.putIfAbsent(clazz, it)
-            } ?: run {
-                wrappedTextMethodMisses.add(clazz)
-                return view as? TextView
-            }
-        }
+        val method = wrappedTextMethod?.takeIf { it.declaringClass.isInstance(view) } ?: return view as? TextView
         return KavaReflector.invoke(method, view) as? TextView ?: view as? TextView
     }
 
     private fun renderedText(owner: View, textView: TextView?): CharSequence {
         if (isNoMeasuredTextView(owner)) {
-            val access = noMeasuredTextAccess(owner) ?: return ""
+            val access = noMeasuredAccess ?: return ""
             return KavaReflector.invoke(access.getText, owner) as? CharSequence ?: ""
         }
         if (textView == null) return ""
         if (!isNeatTextView(owner)) return textView.text ?: ""
-        val clazz = owner.javaClass
-        val method = neatTextMethodCache[clazz] ?: run {
-            if (neatTextMethodMisses.contains(clazz)) return textView.text ?: ""
-            KavaReflector.findCompatibleMethod(clazz, "a")?.also {
-                neatTextMethodCache.putIfAbsent(clazz, it)
-            } ?: run {
-                neatTextMethodMisses.add(clazz)
-                return textView.text ?: ""
-            }
-        }
+        val method = neatTextMethod?.takeIf { it.declaringClass.isInstance(owner) } ?: return textView.text ?: ""
         return (KavaReflector.invoke(method, owner) as? CharSequence)
             ?.takeIf { it.isNotEmpty() }
             ?: textView.text
@@ -1337,7 +1323,7 @@ private class HomeTextColorRuntime(
 
     private fun textColors(owner: View, textView: TextView?): ColorStateList? {
         if (isNoMeasuredTextView(owner)) {
-            val access = noMeasuredTextAccess(owner) ?: return null
+            val access = noMeasuredAccess ?: return null
             return KavaReflector.invoke(access.getTextColors, owner) as? ColorStateList
         }
         return textView?.textColors
@@ -1345,7 +1331,7 @@ private class HomeTextColorRuntime(
 
     private fun textSize(owner: View, textView: TextView?): Float? {
         if (isNoMeasuredTextView(owner)) {
-            val access = noMeasuredTextAccess(owner) ?: return null
+            val access = noMeasuredAccess ?: return null
             return (KavaReflector.invoke(access.getTextSize, owner) as? Number)?.toFloat()
         }
         return textView?.textSize
@@ -1353,7 +1339,7 @@ private class HomeTextColorRuntime(
 
     private fun textPaint(owner: View, textView: TextView?): Paint? {
         if (isNoMeasuredTextView(owner)) {
-            val access = noMeasuredTextAccess(owner) ?: return null
+            val access = noMeasuredAccess ?: return null
             return KavaReflector.invoke(access.getPaint, owner) as? Paint
         }
         return textView?.paint
@@ -1361,7 +1347,7 @@ private class HomeTextColorRuntime(
 
     private fun textLayout(owner: View, textView: TextView?): Layout? {
         if (isNoMeasuredTextView(owner)) {
-            val access = noMeasuredTextAccess(owner) ?: return null
+            val access = noMeasuredAccess ?: return null
             return KavaReflector.invoke(access.getLayout ?: return null, owner) as? Layout
         }
         return textView?.layout
@@ -1369,7 +1355,7 @@ private class HomeTextColorRuntime(
 
     private fun setTextColors(owner: View, textView: TextView?, colors: ColorStateList): Boolean {
         if (isNoMeasuredTextView(owner)) {
-            val access = noMeasuredTextAccess(owner) ?: return false
+            val access = noMeasuredAccess ?: return false
             val expected = colors.getColorForState(owner.drawableState, colors.defaultColor)
             val listApplied = access.setTextColorList?.let {
                 KavaReflector.invokeSuccessfully(it, owner, colors)
@@ -1405,59 +1391,16 @@ private class HomeTextColorRuntime(
     }
 
     private fun invokeNeatTextColor(view: View, color: Int) {
-        val clazz = view.javaClass
-        val method = neatColorMethodCache[clazz] ?: run {
-            if (neatColorMethodMisses.contains(clazz)) return
-            KavaReflector.findCompatibleMethod(clazz, "setTextColor", color)?.also {
-                neatColorMethodCache.putIfAbsent(clazz, it)
-            } ?: run {
-                neatColorMethodMisses.add(clazz)
-                return
-            }
-        }
+        val method = neatColorMethod?.takeIf { it.declaringClass.isInstance(view) } ?: return
         KavaReflector.invoke(method, view, color)
     }
 
-    private fun isNeatTextView(view: View): Boolean {
-        val clazz = view.javaClass
-        neatClassCache[clazz]?.let { return it }
-        var current: Class<*>? = clazz
-        var result = false
-        while (current != null && current != Any::class.java) {
-            val name = current.name
-            if (name == "com.tencent.mm.ui.widget.MMNeat7extView" ||
-                name == "com.tencent.neattextview.textview.view.NeatTextView" ||
-                name.contains("NeatTextView")
-            ) {
-                result = true
-                break
-            }
-            current = current.superclass
-        }
-        neatClassCache.putIfAbsent(clazz, result)
-        return result
-    }
+    private fun isNeatTextView(view: View): Boolean =
+        neatTextClass?.isInstance(view) == true || mmNeatTextClass?.isInstance(view) == true
 
-    private fun isNoMeasuredTextView(view: View): Boolean {
-        val clazz = view.javaClass
-        noMeasuredClassCache[clazz]?.let { return it }
-        var current: Class<*>? = clazz
-        var result = false
-        while (current != null && current != Any::class.java) {
-            if (current.name == NO_MEASURED_TEXT_VIEW) {
-                result = true
-                break
-            }
-            current = current.superclass
-        }
-        noMeasuredClassCache.putIfAbsent(clazz, result)
-        return result
-    }
+    private fun isNoMeasuredTextView(view: View): Boolean = noMeasuredClass?.isInstance(view) == true
 
-    private fun noMeasuredTextAccess(view: View): NoMeasuredTextAccess? {
-        val clazz = view.javaClass
-        noMeasuredAccessCache[clazz]?.let { return it }
-        if (noMeasuredAccessMisses.contains(clazz)) return null
+    private fun resolveNoMeasuredAccess(clazz: Class<*>): NoMeasuredTextAccess? {
         val access = runCatching {
             val setTextColorList = KavaReflector.findMethodRecursive(
                 clazz,
@@ -1481,14 +1424,8 @@ private class HomeTextColorRuntime(
                 setTextColorInt = setTextColorInt
             )
         }.getOrNull()
-        if (access == null) {
-            if (noMeasuredAccessMisses.add(clazz)) {
-                HLog.e("$TAG 无法解析 NoMeasuredTextView 颜色接口: class=${clazz.name}")
-            }
-            return null
-        }
-        noMeasuredAccessCache.putIfAbsent(clazz, access)
-        return noMeasuredAccessCache[clazz] ?: access
+        if (access == null) HLog.e("$TAG 无法解析 NoMeasuredTextView 颜色接口: class=${clazz.name}")
+        return access
     }
 
     private fun isExcludedPreferencePage(row: View): Boolean {
@@ -1751,11 +1688,9 @@ private class HomeTextColorRuntime(
         override fun intercept(chain: XposedInterface.Chain): Any? {
             return with(owner) {
                 val outcome = chain.proceed()
-                val args = chain.args
-                if (destroyed) return outcome
+                if (destroyed || !config.enabled) return outcome
                 val view = outcome as? View ?: return outcome
-                if (viewAnchor(view) !in FIXED_CONTACT_ENTRY_ANCHORS) return outcome
-                val creationContext = args.getOrNull(1) as? Context
+                val creationContext = chain.getArg(1) as? Context
                 if (!isContactsPage(view.context) && !isContactsPage(creationContext) &&
                     !isLauncherPage(view.context) && !isLauncherPage(creationContext)
                 ) return outcome
@@ -1765,26 +1700,23 @@ private class HomeTextColorRuntime(
         }
     }
 
-    private class RecyclerRowHook(private val owner: HomeTextColorRuntime) : XposedInterface.Hooker {
-        override fun intercept(chain: XposedInterface.Chain): Any? {
-            return with(owner) {
-                val args = chain.args
-                run {
-                    findRootView(args.getOrNull(0))?.let {
-                        deferredConversationRows.remove(it)
-                        restoreRow(it)
-                    }
-                }
-                val outcome = chain.proceed()
-                if (destroyed) return outcome
-                val root = findRootView(args.getOrNull(0)) ?: return outcome
-                val kind = resolveRecyclerRowKind(root) ?: run {
-                    trackedRows.remove(root)
-                    return outcome
-                }
-                applyBoundRow(root, kind)
+    private class RecyclerRowHook(
+        private val owner: HomeTextColorRuntime,
+        private val holderField: Field
+    ) : XposedInterface.Hooker {
+        override fun intercept(chain: XposedInterface.Chain): Any? = with(owner) {
+            val holder = chain.getArg(0) ?: return chain.proceed()
+            val root = KavaReflector.readField(holderField, holder) as? View ?: return chain.proceed()
+            deferredConversationRows.remove(root)
+            restoreRow(root)
+            val outcome = chain.proceed()
+            if (destroyed || !config.enabled) return outcome
+            val kind = resolveRecyclerRowKind(root) ?: run {
+                trackedRows.remove(root)
                 return outcome
             }
+            applyBoundRow(root, kind)
+            outcome
         }
     }
 }

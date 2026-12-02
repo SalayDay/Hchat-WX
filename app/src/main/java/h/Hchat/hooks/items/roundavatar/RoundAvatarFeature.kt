@@ -35,9 +35,9 @@ class RoundAvatarFeature : BaseFeature() {
 
     override fun name(): String = "圆角头像"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(RoundAvatarSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        RoundAvatarSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = RoundAvatarRuntime(context).also { it.installNotificationHooks() }

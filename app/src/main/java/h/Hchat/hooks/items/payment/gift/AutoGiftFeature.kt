@@ -15,9 +15,9 @@ class AutoGiftFeature : BaseFeature() {
 
     override fun name(): String = "自动抢礼物"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(GiftSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        GiftSettingsProvider()
+    )
 
     @Throws(Throwable::class)
     override fun onFeatureInstall(context: FeatureContext) {

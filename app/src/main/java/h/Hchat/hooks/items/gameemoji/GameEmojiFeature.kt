@@ -23,9 +23,9 @@ class GameEmojiFeature : BaseFeature() {
 
     override fun name(): String = "指定骰子猜拳"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(GameEmojiSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        GameEmojiSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = GameEmojiRuntime(context, ::logRuntimeError)

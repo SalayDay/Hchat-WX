@@ -91,11 +91,16 @@ class DexKitBridge : Closeable {
     /** 仅查询驻留状态，不因此创建 native 引擎。 */
     val isNativeLoaded get() = idleNative?.isLoaded ?: (token != 0L)
 
-    private constructor(apkPath: String, idleTimeoutMillis: Long, onIdleRelease: Runnable?) {
+    fun releaseNativeIfIdle() {
+        idleNative?.releaseIfIdle()
+    }
+
+    private constructor(apkPath: String, idleTimeoutMillis: Long, onIdleRelease: Runnable?, beforeNativeOpen: Runnable?) {
         val identity = ManagedApkIdentity(apkPath)
         idleNative = IdleNativeHandle(idleTimeoutMillis, {
             // 同一路径被替换后，旧结果的编号不能用于新 APK。
             identity.verifyUnchanged()
+            beforeNativeOpen?.run()
             val pointer = nativeInitDexKit(identity.path)
             if (pointer != 0L) {
                 try {
@@ -648,7 +653,12 @@ class DexKitBridge : Closeable {
         @JvmStatic
         @JvmOverloads
         fun createManaged(apkPath: String, idleTimeoutMillis: Long, onIdleRelease: Runnable? = null): DexKitBridge {
-            return DexKitBridge(apkPath, idleTimeoutMillis, onIdleRelease)
+            return DexKitBridge(apkPath, idleTimeoutMillis, onIdleRelease, null)
+        }
+
+        @JvmStatic
+        fun createManagedWithLoader(apkPath: String, idleTimeoutMillis: Long, beforeNativeOpen: Runnable): DexKitBridge {
+            return DexKitBridge(apkPath, idleTimeoutMillis, null, beforeNativeOpen)
         }
 
         /**

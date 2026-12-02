@@ -34,9 +34,9 @@ class QuickGroupChatLabelFeature : BaseFeature() {
 
     override fun name(): String = "快捷设置群聊标签"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(QuickGroupChatLabelSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        QuickGroupChatLabelSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = QuickGroupChatLabelRuntime(context, ::logFeatureError)

@@ -18,9 +18,9 @@ class TextSpeechFeature : BaseFeature() {
 
     override fun name(): String = "文字转语音播报"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(TextSpeechSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        TextSpeechSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = TextSpeechRuntime(context.hostContext())

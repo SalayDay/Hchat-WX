@@ -25,9 +25,9 @@ class RemoveForwardLimitFeature : BaseFeature() {
 
     override fun name(): String = "移除转发限制"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(RemoveForwardLimitSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        RemoveForwardLimitSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         val currentHooker = RemoveForwardLimitHooker(context, ::logRuntimeError)

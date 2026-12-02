@@ -21,9 +21,9 @@ class AutoViewOriginalFeature : BaseFeature() {
 
     override fun name(): String = "自动查看原图"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(AutoViewOriginalSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        AutoViewOriginalSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = AutoViewOriginalRuntime(context, ::logFeatureError)

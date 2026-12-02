@@ -30,9 +30,9 @@ class MomentsAutoCommentFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈自动评论"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsAutoCommentSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsAutoCommentSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = MomentsAutoCommentRuntime(context, ::logError).also { it.start() }

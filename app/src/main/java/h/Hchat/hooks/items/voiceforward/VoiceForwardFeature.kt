@@ -61,9 +61,9 @@ class VoiceForwardFeature : BaseFeature() {
 
     override fun name(): String = "语音转发保存"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(VoiceForwardSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        VoiceForwardSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = VoiceForwardHooker(context, ::logFeatureError)

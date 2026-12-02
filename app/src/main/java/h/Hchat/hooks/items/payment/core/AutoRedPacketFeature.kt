@@ -15,8 +15,11 @@ class AutoRedPacketFeature : BaseFeature() {
 
     override fun name(): String = "自动抢红包"
 
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        RedPacketSettingsProvider()
+    )
+
     override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(RedPacketSettingsProvider())
 
         subscribe(Events.RedPacketGrabbed::class.java) {
             // 预留给跨功能通知、统计等逻辑。

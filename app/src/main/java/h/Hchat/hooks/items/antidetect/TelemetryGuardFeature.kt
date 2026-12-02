@@ -42,6 +42,12 @@ class TelemetryGuardFeature : BaseFeature() {
     override fun featureId() = ID
     override fun name() = "拦截风控上报"
 
+    override fun settingsProviders(): List<FeatureSettingsProvider> = listOf(
+        object : SimpleFeatureSettingsProvider(
+            ID, name(), "丢弃已知风控上报请求，默认开启。", FeatureSettingsProvider.CATEGORY_ENHANCE
+        ) {}
+    )
+
     /**
      * 守卫在每个网络请求上都会读一次开关，必须走热路径缓存：
      * 直接读配置文件要拼字符串 + 拿锁，挂在发包链路上代价明显。
@@ -53,17 +59,6 @@ class TelemetryGuardFeature : BaseFeature() {
         enabled() && TelemetryUriPolicy.shouldBlock(uri)
     }
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(
-            object : SimpleFeatureSettingsProvider(
-                ID,
-                name(),
-                "丢弃 stackreport / reportdevice / newreportkvcomm / rtkvreport 等风控上报请求，" +
-                    "从通道上断掉检测结果的回传。默认开启。",
-                FeatureSettingsProvider.CATEGORY_ENHANCE
-            ) {}
-        )
-    }
 
     override fun onFeatureInstall(context: FeatureContext) {
         val config = context.configStore()

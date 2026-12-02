@@ -874,10 +874,12 @@ fun ScriptPluginManagerPage(
         loading = false
     }
     DisposableEffect(context) {
-        val subscription = ScriptPluginRuntime.subscribePluginCatalog(context) {
-            Handler(Looper.getMainLooper()).post { refreshVersion++ }
-        }
-        onDispose { subscription.unsubscribe() }
+        val subscription = if (h.Hchat.hooks.items.script.legacy.LegacyHostProcessState.isWeChatHostProcess()) {
+            ScriptPluginRuntime.subscribePluginCatalog(context) {
+                Handler(Looper.getMainLooper()).post { refreshVersion++ }
+            }
+        } else null
+        onDispose { subscription?.unsubscribe() }
     }
     DisposableEffect(Unit) {
         pageActive.set(true)
@@ -1839,8 +1841,9 @@ internal fun showAfterDialogDismiss(context: Context, action: () -> Unit) {
 }
 
 internal fun showScriptPluginManagerError(context: Context, error: Throwable) {
-    h.Hchat.utils.HLog.e("[Hchat:ScriptManager] ${error.message ?: "操作失败"}", error)
-    Toast.makeText(context, error.message ?: "操作失败", Toast.LENGTH_LONG).show()
+    val message = error.message ?: "操作失败"
+    h.Hchat.hooks.items.script.storage.ScriptPluginStorage.logFailure("Hchat:ScriptManager", message, error)
+    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
 }
 
 @Composable

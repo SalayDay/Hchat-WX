@@ -23,9 +23,9 @@ class HideChatMenuFeature : BaseFeature() {
 
     override fun name(): String = "隐藏长按菜单"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(HideChatMenuSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        HideChatMenuSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = HideChatMenuRuntime(context)

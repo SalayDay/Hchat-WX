@@ -36,9 +36,9 @@ class FinderMediaDownloadFeature : BaseFeature() {
 
     override fun name(): String = "视频号媒体下载"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(FinderMediaDownloadSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        FinderMediaDownloadSettingsProvider()
+    )
 
     override fun isEnabled(context: FeatureContext): Boolean {
         val sp = HchatStorage.preferences(context.hostContext(), FinderMediaDownloadSettings.PREFS_NAME)

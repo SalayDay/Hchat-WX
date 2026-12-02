@@ -21,9 +21,9 @@ class CallRingtoneBlockFeature : BaseFeature() {
 
     override fun name(): String = "屏蔽通话铃声"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(CallRingtoneBlockSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        CallRingtoneBlockSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = CallRingtoneBlockHooker(context, ::logRuntimeError)

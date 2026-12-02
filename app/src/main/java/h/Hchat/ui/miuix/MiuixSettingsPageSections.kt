@@ -1,5 +1,11 @@
 package h.Hchat.ui.miuix
 
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
+import h.Hchat.preferences.ConfigStore
+import h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature
+import h.Hchat.hooks.items.custombottombar.PinnedPillPolicy
 import android.app.Activity
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
@@ -131,6 +137,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -565,6 +572,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 @Composable
@@ -13259,81 +13267,92 @@ internal fun ChatPriorityMiuixPage(
     }
 }
 
-/**
- * 「置顶聊天折叠条胶囊化」设置页：只提供一个开关与说明。
- * 实际改造发生在悬浮底栏开启时的首页。
- */
 @Composable
 internal fun PinnedPillMiuixPage(
     context: Context,
     provider: FeatureSettingsProvider,
     onBack: () -> Unit
 ) {
-    val store = remember(context) { h.Hchat.preferences.ConfigStore(context) }
-    val sp = remember(context) {
-        store.getFeaturePrefs(h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature.ID)
-    }
-    var enabled by remember {
-        mutableStateOf(
-            sp.getBoolean(
-                h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature.KEY_ENABLED,
-                h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature.DEFAULT_ENABLED
-            )
-        )
-    }
-    val listState = rememberLazyListState()
+    val prefs = remember(context) { ConfigStore(context).getFeaturePrefs(PinnedBarPillFeature.ID) }
+    var mode by remember(prefs) { mutableIntStateOf(PinnedBarPillFeature.readMode(prefs)) }
+    var width by remember(prefs) { mutableIntStateOf(PinnedBarPillFeature.readWidth(prefs)) }
     val scrollBehavior = MiuixScrollBehavior()
+    val modes = listOf(
+        PinnedPillPolicy.MODE_FLOATING_PILL to "悬浮胶囊模式",
+        PinnedPillPolicy.MODE_FOLLOW_LIST to "跟随列表滚动",
+        PinnedPillPolicy.MODE_NATIVE to "原生默认"
+    )
+    fun setWidth(value: Int) {
+        if (width == value) return
+        width = value
+        prefs.edit().putInt(PinnedBarPillFeature.KEY_WIDTH_PERCENT, value).apply()
+    }
 
     PageScaffold(
-        title = "置顶折叠条",
-        largeTitle = "置顶折叠条",
+        title = provider.title(),
+        largeTitle = provider.title(),
         scrollBehavior = scrollBehavior,
         bottomBar = { BottomActionBar("返回", onBack) }
     ) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection),
-            state = listState,
             contentPadding = PaddingValues(
                 top = padding.calculateTopPadding() + 8.dp,
                 bottom = padding.calculateBottomPadding() + 84.dp
             )
         ) {
-            item { SmallTitle(text = "开关") }
+            item { SmallTitle(text = "显示模式") }
             item {
                 SettingsCard {
-                    SwitchRow(
-                        checked = enabled,
-                        title = "胶囊化「N个置顶聊天」折叠条",
-                        summary = if (enabled) {
-                            "已开启：居中悬浮小胶囊，位于悬浮底栏正上方"
-                        } else {
-                            "关闭后恢复微信原生全宽黑色条"
-                        }
-                    ) { checked ->
-                        if (sp.edit().putBoolean(
-                                h.Hchat.hooks.items.custombottombar.PinnedBarPillFeature.KEY_ENABLED,
-                                checked
-                            ).commit()
-                        ) {
-                            enabled = checked
-                        } else {
-                            Toast.makeText(context, "保存设置失败", Toast.LENGTH_SHORT).show()
+                    Column(Modifier.selectableGroup()) {
+                        modes.forEachIndexed { index, (value, title) ->
+                            if (index > 0) InsetDivider()
+                            val selected = mode == value
+                            val indicatorColor = if (selected) MiuixTheme.colorScheme.primary
+                                else MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            Row(
+                                modifier = Modifier.fillMaxWidth().selectable(
+                                    selected = selected,
+                                    role = Role.RadioButton,
+                                    onClick = {
+                                        mode = value
+                                        prefs.edit().putInt(PinnedBarPillFeature.KEY_MODE, value).apply()
+                                    }
+                                ).padding(horizontal = 18.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Canvas(Modifier.size(22.dp)) {
+                                    val strokeWidth = 2.dp.toPx()
+                                    drawCircle(indicatorColor, size.minDimension / 2 - strokeWidth, style = Stroke(strokeWidth))
+                                    if (selected) drawCircle(indicatorColor, size.minDimension * 0.24f)
+                                }
+                                Text(title, modifier = Modifier.padding(start = 12.dp))
+                            }
                         }
                     }
                 }
             }
-            item { SmallTitle(text = "说明") }
-            item {
-                SettingsCard {
-                    Text(
-                        text = "仅在开启「悬浮底栏」时生效：折叠条会变成与底栏同风格的半透明全圆角胶囊，" +
-                            "宽度收窄并水平居中，整体上浮到底栏上方 8dp；" +
-                            "开启「悬浮底栏滑动隐藏」时，胶囊会跟随底栏一起收起/弹回。" +
-                            "点击展开/收起置顶聊天的原生行为保持不变。",
-                        style = MiuixTheme.textStyles.footnote1,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
-                    )
+            if (mode == PinnedPillPolicy.MODE_FLOATING_PILL) {
+                item { SmallTitle(text = "胶囊宽度") }
+                item {
+                    SettingsCard {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
+                            val min = PinnedPillPolicy.WIDTH_MIN_PERCENT
+                            val max = PinnedPillPolicy.WIDTH_MAX_PERCENT
+                            Text(if (width == PinnedPillPolicy.WIDTH_WRAP_CONTENT) "自适应内容" else "屏幕宽度 $width%")
+                            Slider(
+                                value = width.coerceIn(min, max).toFloat(),
+                                onValueChange = { setWidth(it.roundToInt().coerceIn(min, max)) },
+                                valueRange = min.toFloat()..max.toFloat(),
+                                steps = max - min - 1,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            TextButton(
+                                text = "自适应内容宽度",
+                                onClick = { setWidth(PinnedPillPolicy.WIDTH_WRAP_CONTENT) }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -13839,6 +13858,7 @@ fun ScriptPluginMarketPage(
                 },
                 onFailure = { error ->
                     installMessage = "安装失败: ${pluginMarketErrorMessage(error)}"
+                    Toast.makeText(context, installMessage, Toast.LENGTH_LONG).show()
                 }
             )
             installingRemoteId = null
@@ -13850,10 +13870,18 @@ fun ScriptPluginMarketPage(
         installingRemoteId = plugin.remotePluginId
         installMessage = ""
         scope.launch {
-            val exists = withContext(Dispatchers.IO) {
-                PluginMarketInstaller.existingLocalPluginId(context, plugin) != null
+            val existing = withContext(Dispatchers.IO) {
+                runCatching { PluginMarketInstaller.existingLocalPluginId(context, plugin) != null }
             }
             installingRemoteId = null
+            val exists = existing.getOrElse { error ->
+                h.Hchat.hooks.items.script.storage.ScriptPluginStorage.logFailure(
+                    "Hchat:PluginMarket", "检查本地插件失败", error
+                )
+                installMessage = "安装失败: ${pluginMarketErrorMessage(error)}"
+                Toast.makeText(context, installMessage, Toast.LENGTH_LONG).show()
+                return@launch
+            }
             if (exists) {
                 pendingOverwrite = plugin
             } else {

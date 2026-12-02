@@ -21,9 +21,9 @@ class FakeScanCameraFeature : BaseFeature() {
 
     override fun name(): String = "模拟相机扫码"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(FakeScanCameraSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        FakeScanCameraSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = FakeScanCameraHooker(context)

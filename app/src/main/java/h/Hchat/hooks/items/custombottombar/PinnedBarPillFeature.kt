@@ -2,46 +2,39 @@ package h.Hchat.hooks.items.custombottombar
 
 import android.app.Activity
 import android.content.res.Configuration
-import android.graphics.Color
+import android.graphics.Canvas
+import android.graphics.ColorFilter
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RenderEffect
+import android.graphics.RenderNode
+import android.graphics.Shader
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
-import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.RelativeLayout
 import android.widget.TextView
+import androidx.annotation.RequiresApi
+import androidx.compose.ui.graphics.toArgb
 import h.Hchat.event.Events
 import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
+import h.Hchat.hooks.api.core.WeChatApis
+import h.Hchat.preferences.HchatStorage
 import h.Hchat.ui.FeatureSettingsProvider
 import h.Hchat.ui.SimpleFeatureSettingsProvider
 import h.Hchat.utils.KavaReflector
 import io.github.libxposed.api.XposedInterface
-import java.lang.ref.WeakReference
-import java.util.Collections
-import java.util.WeakHashMap
+import top.yukonga.miuix.kmp.theme.darkColorScheme
+import top.yukonga.miuix.kmp.theme.lightColorScheme
 
-/**
- * 把微信首页的「N个置顶聊天」折叠条改造成与悬浮底栏风格一致的居中小胶囊。
- *
- * ## 为什么按文本定位
- *
- * 8.0.80 的折叠条在首页是现代列表/旧列表共用的悬停条，类名与 id 都随版本变化，
- * 但文案「…个置顶聊天」是用户可见且稳定的特征。因此遍历当前页面，找到
- * 含该文案的 TextView，再向上取其「接近满宽」的祖先作为折叠条根布局。
- *
- * ## 改造内容
- *
- * - 宽度 MATCH_PARENT → WRAP_CONTENT，水平居中；
- * - 高度 36dp、左右 16dp 内边距；
- * - 背景换成半透明全圆角胶囊 + 细描边（深浅色两套）；
- * - 位置上浮到悬浮底栏正上方 8dp（计算底栏当前 translationY，自动跟随滑动隐藏）；
- * - 只改布局参数、背景与文字颜色，点击展开/收起仍走原生逻辑。
- */
 class PinnedBarPillFeature : BaseFeature() {
     private var runtime: PinnedBarPillRuntime? = null
 
@@ -49,9 +42,14 @@ class PinnedBarPillFeature : BaseFeature() {
 
     override fun name(): String = "置顶聊天折叠条"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(PinnedPillSettingsProvider())
+    override fun isEnabled(context: FeatureContext): Boolean {
+        val prefs = h.Hchat.preferences.HchatStorage.preferences(context.hostContext(), "Hchat_feature_${ID}")
+        val mode = readMode(prefs)
+        return mode != PinnedPillPolicy.MODE_NATIVE
     }
+
+    override fun settingsProviders(): List<FeatureSettingsProvider> = listOf(PinnedPillSettingsProvider())
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = PinnedBarPillRuntime(context) { message, throwable ->
@@ -73,16 +71,37 @@ class PinnedBarPillFeature : BaseFeature() {
     companion object {
         const val ID = "pinned_bar_pill"
         const val KEY_ENABLED = "enabled"
-        /** 默认关闭：胶囊化会改变首页观感，交给用户显式开启。 */
+        const val KEY_MODE = "display_mode"
+        const val KEY_WIDTH_PERCENT = "width_percent"
+        /** WRAP_CONTENT 或 45..90 的屏幕宽度百分比。 */
+        const val DEFAULT_WIDTH_PERCENT = PinnedPillPolicy.WIDTH_WRAP_CONTENT
+        /** 旧版关闭或未设置时，迁移到原生默认。 */
         const val DEFAULT_ENABLED = false
-        const val HOST_ACTIVITY = "com.tencent.mm.ui.MMFragmentActivity"
+        const val HOST_ACTIVITY = "com.tencent.mm.ui.LauncherUI"
+        fun readMode(prefs: android.content.SharedPreferences): Int {
+            val legacyMode = if (prefs.getBoolean(KEY_ENABLED, DEFAULT_ENABLED)) {
+                PinnedPillPolicy.MODE_FLOATING_PILL
+            } else {
+                PinnedPillPolicy.MODE_NATIVE
+            }
+            return when (val mode = prefs.getInt(KEY_MODE, legacyMode)) {
+                PinnedPillPolicy.MODE_FLOATING_PILL, PinnedPillPolicy.MODE_FOLLOW_LIST -> mode
+                else -> PinnedPillPolicy.MODE_NATIVE
+            }
+        }
+
+        fun readWidth(prefs: android.content.SharedPreferences): Int {
+            val width = prefs.getInt(KEY_WIDTH_PERCENT, DEFAULT_WIDTH_PERCENT)
+            return if (width == PinnedPillPolicy.WIDTH_WRAP_CONTENT) width
+            else width.coerceIn(PinnedPillPolicy.WIDTH_MIN_PERCENT, PinnedPillPolicy.WIDTH_MAX_PERCENT)
+        }
     }
 }
 
 class PinnedPillSettingsProvider : SimpleFeatureSettingsProvider(
     PinnedBarPillFeature.ID,
     "置顶折叠条胶囊化",
-    "把「N个置顶聊天」折叠条改成居中小胶囊，跟随悬浮底栏隐藏",
+    "设置「N个置顶聊天」的显示模式与胶囊宽度",
     FeatureSettingsProvider.CATEGORY_PRACTICAL
 )
 
@@ -112,332 +131,407 @@ private class PinnedBarPillRuntime(
     private val logger: (String, Throwable?) -> Unit
 ) {
     private val prefs = context.configStore().getFeaturePrefs(PinnedBarPillFeature.ID)
-
-    /** 已改造的折叠条 → 原生样式快照。 */
-    private val styled = Collections.synchronizedMap(WeakHashMap<View, StyleSnapshot>())
-
-    /** 折叠条里的锚点 TextView → 原生文字颜色。 */
-    private val labels = Collections.synchronizedMap(WeakHashMap<TextView, Int>())
-
-    private val layoutListeners = Collections.synchronizedMap(
-        WeakHashMap<View, WeakReference<ViewTreeObserver.OnGlobalLayoutListener>>()
-    )
-    private val reapplyFlags = Collections.synchronizedMap(WeakHashMap<View, java.util.concurrent.atomic.AtomicBoolean>())
-    private val activeDecors = Collections.synchronizedMap(WeakHashMap<Activity, WeakReference<ViewGroup>>())
-    private val diagnostics = Collections.synchronizedSet(HashSet<String>())
-    private var installed = false
-
-    private val visibilityListener = FloatingBarVisibilityBus.Listener { hidden ->
-        animatePills(hidden)
+    private val floatingPrefs = HchatStorage.preferences(context.hostContext(), FloatingBottomBarSettings.PREFS_NAME)
+    private val lightSurface = lightColorScheme().surfaceContainer
+    private val darkSurface = darkColorScheme().surfaceContainer
+    private val handler = Handler(Looper.getMainLooper())
+    private val logged = HashSet<String>()
+    private var homeClass: Class<*>? = null
+    private var hook: XposedInterface.HookHandle? = null
+    private var home: HomeWindow? = null
+    private val settingsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        handler.post { home?.requestScan() }
     }
+    private val barListener = FloatingBarVisibilityBus.Listener { home?.requestScan() }
 
     fun install(): Boolean {
-        if (installed) return true
-        val base = KavaReflector.loadClass(
-            PinnedBarPillFeature.HOST_ACTIVITY,
-            context.hostClassLoader()
-        ) ?: run {
-            logger("置顶折叠条：找不到 ${PinnedBarPillFeature.HOST_ACTIVITY}", null)
-            return false
-        }
-        val onResume = KavaReflector.findMethodRecursive(base, "onResume") ?: run {
-            logger("置顶折叠条：找不到 onResume", null)
-            return false
-        }
+        if (hook != null) return true
+        val launcher = KavaReflector.loadClass(PinnedBarPillFeature.HOST_ACTIVITY, context.hostClassLoader())
+            ?: return false
+        val resume = KavaReflector.findMethodRecursive(launcher, "onResume") ?: return false
         return runCatching {
-            HookRegistry.get().hook(onResume, ResumeHooker(this))
-            FloatingBarVisibilityBus.register(visibilityListener)
-            installed = true
-            logger(
-                "置顶折叠条：已挂载 ${PinnedBarPillFeature.HOST_ACTIVITY}#onResume，开关 " +
-                    "${if (enabled()) "开" else "关"}",
-                null
-            )
+            homeClass = launcher
+            hook = HookRegistry.get().hook(resume, ResumeHooker(this))
+            prefs.registerOnSharedPreferenceChangeListener(settingsListener)
+            floatingPrefs.registerOnSharedPreferenceChangeListener(settingsListener)
+            FloatingBarVisibilityBus.register(barListener)
+            handler.post {
+                if (hook != null) {
+                    WeChatApis.currentActivity()?.currentActivity()?.takeIf(launcher::isInstance)?.let(::observe)
+                }
+            }
             true
-        }.getOrElse {
-            logger("置顶折叠条 Hook 安装失败", it)
-            false
-        }
+        }.onFailure { logger("置顶折叠条：安装首页监听失败", it) }.getOrDefault(false)
     }
-
-    private fun enabled(): Boolean = prefs.getBoolean(PinnedBarPillFeature.KEY_ENABLED, PinnedBarPillFeature.DEFAULT_ENABLED)
 
     private class ResumeHooker(private val runtime: PinnedBarPillRuntime) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
             val result = chain.proceed()
             val activity = chain.thisObject as? Activity ?: return result
-            runtime.onActivityResumed(activity)
+            if (runtime.homeClass?.isInstance(activity) == true) {
+                runCatching { runtime.observe(activity) }
+                    .onFailure { runtime.logger("置顶折叠条：注册首页观察器失败", it) }
+            }
             return result
         }
     }
 
-    private fun onActivityResumed(activity: Activity) {
-        val decor = activity.window?.decorView as? ViewGroup ?: return
-        activeDecors[activity] = WeakReference(decor)
-        decor.post { runCatching { apply(activity, decor) } }
+    private fun observe(activity: Activity) {
+        val decor = activity.window.decorView as? ViewGroup ?: return
+        if (home?.decor !== decor) {
+            home?.close()
+            home = HomeWindow(decor)
+        }
+        home?.requestScan()
     }
 
     fun destroy() {
-        installed = false
-        FloatingBarVisibilityBus.unregister(visibilityListener)
-        restoreAll()
-        layoutListeners.clear()
-        reapplyFlags.clear()
-        activeDecors.clear()
+        val handle = hook
+        hook = null
+        homeClass = null
+        if (handle != null) runCatching { HookRegistry.get().unhook(handle) }
+        prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
+        floatingPrefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
+        FloatingBarVisibilityBus.unregister(barListener)
+        handler.post {
+            home?.close()
+            home = null
+        }
     }
 
-    private fun apply(activity: Activity, decor: ViewGroup) {
-        if (!enabled()) {
-            restoreAll()
-            return
+    private inner class HomeWindow(val decor: ViewGroup) : View.OnAttachStateChangeListener {
+        private var observer: ViewTreeObserver? = null
+        private var target: FoldBanner? = null
+        private var saved: OriginalStyle? = null
+        private var bar: View? = null
+        private var mode = PinnedPillPolicy.MODE_NATIVE
+        private var scheduled = false
+        private val barPosition = IntArray(2)
+        private val rowPosition = IntArray(2)
+        private val decorPosition = IntArray(2)
+        private val scan = Runnable {
+            scheduled = false
+            runCatching { applyMode() }.onFailure { logger("置顶折叠条：更新首页失败", it) }
         }
-        // 先注册布局监听，再做其它判断：底栏和折叠条都是在页面加载后陆续 inflate
-        // 出来的，第一次 apply 很可能还没它们；只有挂上监听才有"等下再来一次"的机会。
-        // 之前把注册放在 height<=0 的 return 之后，导致第一次遇到未测量的底栏就永久放弃，
-        // 胶囊化完全失效。
-        ensureLayoutListener(activity, decor)
-        val bar = decor.findViewWithTag<View>(CustomBottomBarFeature.FLOATING_BOTTOM_BAR_TAG)
-        if (bar == null) {
-            // 只有开启悬浮底栏时才需要胶囊化；否则保持微信原样。
-            diagnoseOnce(activity, "未找到悬浮底栏（需要开启悬浮底栏）")
-            restoreAll()
-            return
-        }
-        // 底栏刚挂上还没测量（height=0）时算出的上浮偏移是错的，会顶到屏幕底部。
-        // 这里直接返回即可——上面的布局监听会在测量完成后再次调用 apply。
-        if (bar.height <= 0) return
-        val label = findPinnedLabel(decor, bar) ?: run {
-            diagnoseOnce(activity, "未找到「置顶聊天」折叠条文案")
-            return
-        }
-        val container = findPillContainer(label, decor)
-        stylePill(container, label, bar)
-    }
-
-    /** 胶囊化没生效时说明卡在哪一步（每个页面只记一次，避免刷屏）。 */
-    private fun diagnoseOnce(activity: Activity, reason: String) {
-        if (!diagnostics.add("skip:" + activity.javaClass.name)) return
-        logger("置顶折叠条：${activity.javaClass.simpleName} 跳过胶囊化 —— $reason", null)
-    }
-
-    /** 找含「置顶聊天」文案的 TextView，跳过模块自己注入的悬浮底栏子树。 */
-    private fun findPinnedLabel(root: View, floatingBar: View): TextView? {
-        var found: TextView? = null
-        val stack = ArrayDeque<View>()
-        stack.addLast(root)
-        val visited = HashSet<View>()
-        while (stack.isNotEmpty() && visited.size < MAX_SCAN_VIEWS) {
-            val view = stack.removeLast()
-            if (!visited.add(view)) continue
-            if (view === floatingBar) continue
-            if ((view.tag as? String)?.startsWith("Hchat:") == true) continue
-            if (view is TextView && PinnedPillPolicy.isPinnedBarText(view.text)) {
-                found = view
-                break
+        private val layout = ViewTreeObserver.OnGlobalLayoutListener { requestScan() }
+        private val scroll = ViewTreeObserver.OnScrollChangedListener {
+            if (mode == PinnedPillPolicy.MODE_FLOATING_PILL && saved?.blurred == true) {
+                target?.host?.invalidate()
             }
-            if (view is ViewGroup) {
-                for (index in 0 until view.childCount) stack.addLast(view.getChildAt(index))
-            }
+            requestScan()
         }
-        return found
-    }
-
-    /** 从文案往上取「接近满宽」的祖先作为折叠条根布局；取不到就退回直接父容器。 */
-    private fun findPillContainer(label: TextView, decor: ViewGroup): View {
-        val screenWidth = decor.width.takeIf { it > 0 } ?: decor.resources.displayMetrics.widthPixels
-        var current: View = label
-        var candidate: View = (label.parent as? View) ?: label
-        var depth = 0
-        while (depth < MAX_CONTAINER_DEPTH) {
-            val parent = current.parent as? View ?: break
-            if (parent === decor) break
-            val wide = parent.width >= screenWidth * 0.85f ||
-                (parent.layoutParams?.width == ViewGroup.LayoutParams.MATCH_PARENT)
-            if (wide) {
-                candidate = parent
-                break
-            }
-            current = parent
-            depth++
-        }
-        return candidate
-    }
-
-    private fun stylePill(container: View, label: TextView, bar: View) {
-        if (!styled.containsKey(container)) {
-            synchronized(styled) { styled[container] = capture(container, label) }
-        }
-        val density = container.resources.displayMetrics.density
-        val night = (container.resources.configuration.uiMode and
-            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val params = container.layoutParams
-        runCatching {
-            params.width = ViewGroup.LayoutParams.WRAP_CONTENT
-            params.height = (PinnedPillPolicy.HEIGHT_DP * density).toInt()
-            when (params) {
-                is FrameLayout.LayoutParams -> params.gravity = android.view.Gravity.CENTER_HORIZONTAL
-                is LinearLayout.LayoutParams -> params.gravity = android.view.Gravity.CENTER_HORIZONTAL
-                is RelativeLayout.LayoutParams -> params.addRule(RelativeLayout.CENTER_HORIZONTAL)
-                else -> Unit
-            }
-            if (params is ViewGroup.MarginLayoutParams) {
-                params.bottomMargin = 0
-                params.topMargin = 0
-            }
-            container.layoutParams = params
-        }
-        container.minimumHeight = (PinnedPillPolicy.HEIGHT_DP * density).toInt()
-        val horizontal = (PinnedPillPolicy.HORIZONTAL_PADDING_DP * density).toInt()
-        container.setPadding(horizontal, 0, horizontal, 0)
-        container.background = pillBackground(night, density)
-        if (!labels.containsKey(label)) labels[label] = label.currentTextColor
-        label.setTextColor(if (night) 0xFFEDEDED.toInt() else 0xFF1A1A1A.toInt())
-        container.translationY = PinnedPillPolicy.offsetFor(
-            bar.height,
-            (PinnedPillPolicy.GAP_DP * density).toInt(),
-            bar.translationY
-        )
-        if (diagnostics.add(container.javaClass.name)) {
-            logger(
-                "置顶折叠条：已胶囊化 container=${container.javaClass.simpleName} " +
-                    "label=「${label.text}」 底栏高=${bar.height} 深色=$night",
-                null
-            )
-        }
-    }
-
-    private fun pillBackground(night: Boolean, density: Float): GradientDrawable {
-        val radius = PinnedPillPolicy.RADIUS_DP * density
-        return GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = radius
-            setColor(if (night) 0xE02B2B2B.toInt() else 0xF2FFFFFF.toInt())
-            setStroke(
-                (density).toInt().coerceAtLeast(1),
-                if (night) 0x33FFFFFF else 0x14000000
-            )
-        }
-    }
-
-    private data class StyleSnapshot(
-        val width: Int,
-        val height: Int,
-        val gravity: Int,
-        val relativeCenter: Boolean,
-        val bottomMargin: Int,
-        val topMargin: Int,
-        val background: Drawable?,
-        val paddingLeft: Int,
-        val paddingRight: Int,
-        val minHeight: Int,
-        val translationY: Float,
-        val textColor: Int
-    ) {
-        val originalWidth: Int get() = width
-    }
-
-    private fun capture(container: View, label: TextView): StyleSnapshot {
-        val params = container.layoutParams
-        val gravity = when (params) {
-            is FrameLayout.LayoutParams -> params.gravity
-            is LinearLayout.LayoutParams -> params.gravity
-            else -> -1
-        }
-        val relativeCenter = params is RelativeLayout.LayoutParams &&
-            params.getRules().getOrNull(RelativeLayout.CENTER_HORIZONTAL) == RelativeLayout.TRUE
-        return StyleSnapshot(
-            width = params?.width ?: ViewGroup.LayoutParams.WRAP_CONTENT,
-            height = params?.height ?: ViewGroup.LayoutParams.WRAP_CONTENT,
-            gravity = gravity,
-            relativeCenter = relativeCenter,
-            bottomMargin = (params as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0,
-            topMargin = (params as? ViewGroup.MarginLayoutParams)?.topMargin ?: 0,
-            background = container.background,
-            paddingLeft = container.paddingLeft,
-            paddingRight = container.paddingRight,
-            minHeight = container.minimumHeight,
-            translationY = container.translationY,
-            textColor = label.currentTextColor
-        )
-    }
-
-    private fun ensureLayoutListener(activity: Activity, decor: ViewGroup) {
-        val existing = synchronized(layoutListeners) { layoutListeners[decor]?.get() }
-        if (existing != null) return
-        val listener = ViewTreeObserver.OnGlobalLayoutListener {
-            if (!enabled()) return@OnGlobalLayoutListener
-            val flag = synchronized(reapplyFlags) {
-                reapplyFlags.getOrPut(decor) { java.util.concurrent.atomic.AtomicBoolean(false) }
-            }
-            if (!flag.compareAndSet(false, true)) return@OnGlobalLayoutListener
-            decor.post {
-                flag.set(false)
-                if (activity.isFinishing || activity.isDestroyed) return@post
-                runCatching { apply(activity, decor) }
-            }
-        }
-        runCatching { decor.viewTreeObserver.addOnGlobalLayoutListener(listener) }
-            .onSuccess { layoutListeners[decor] = WeakReference(listener) }
-            .onFailure { logger("置顶折叠条：注册布局监听失败", it) }
-    }
-
-    /** 底栏隐藏/显示时，让所有胶囊同步做位移动画。 */
-    private fun animatePills(hidden: Boolean) {
-        val snapshot = synchronized(styled) { styled.keys.toList() }
-        if (snapshot.isEmpty()) return
-        for (pill in snapshot) {
-            val root = pill.rootView as? ViewGroup ?: continue
-            val bar = root.findViewWithTag<View>(CustomBottomBarFeature.FLOATING_BOTTOM_BAR_TAG) ?: continue
-            val density = pill.resources.displayMetrics.density
-            val target = PinnedPillPolicy.offsetFor(
-                bar.height,
-                (PinnedPillPolicy.GAP_DP * density).toInt(),
-                if (hidden) bar.height + PinnedPillPolicy.GAP_DP * density else 0f
-            )
-            runCatching {
-                pill.animate().cancel()
-                pill.animate().translationY(target).setDuration(BAR_ANIMATION_MS).start()
-            }
-        }
-    }
-
-    private fun restoreAll() {
-        val snapshot = synchronized(styled) { styled.entries.map { it.key to it.value } }
-        if (snapshot.isEmpty()) return
-        styled.clear()
-        for ((container, style) in snapshot) {
-            runCatching {
-                val params = container.layoutParams
-                params?.width = style.width
-                params?.height = style.height
-                when (params) {
-                    is FrameLayout.LayoutParams -> if (style.gravity != -1) params.gravity = style.gravity
-                    is LinearLayout.LayoutParams -> if (style.gravity != -1) params.gravity = style.gravity
-                    is RelativeLayout.LayoutParams -> if (style.relativeCenter) {
-                        params.addRule(RelativeLayout.CENTER_HORIZONTAL)
+        private val preDraw = ViewTreeObserver.OnPreDrawListener {
+            val host = target?.host
+            val anchor = bar
+            if (mode != PinnedPillPolicy.MODE_NATIVE && target == null) requestScan()
+            if (host?.isShown == true) {
+                when (mode) {
+                    PinnedPillPolicy.MODE_FOLLOW_LIST -> hideOverlay(host)
+                    PinnedPillPolicy.MODE_FLOATING_PILL -> if (anchor?.isShown == true && saved?.pillBackground != null) {
+                        position(host, anchor)
+                    } else {
+                        requestScan()
                     }
-                    else -> Unit
                 }
-                if (params is ViewGroup.MarginLayoutParams) {
-                    params.bottomMargin = style.bottomMargin
-                    params.topMargin = style.topMargin
-                }
-                container.layoutParams = params
-                container.background = style.background
-                container.setPadding(style.paddingLeft, container.paddingTop, style.paddingRight, container.paddingBottom)
-                container.minimumHeight = style.minHeight
-                container.animate().cancel()
-                container.translationY = style.translationY
+            }
+            true
+        }
+
+        init {
+            decor.addOnAttachStateChangeListener(this)
+            if (decor.isAttachedToWindow) onViewAttachedToWindow(decor)
+        }
+
+        override fun onViewAttachedToWindow(v: View) {
+            val tree = decor.viewTreeObserver
+            if (observer === tree) return
+            observer = tree
+            tree.addOnGlobalLayoutListener(layout)
+            tree.addOnScrollChangedListener(scroll)
+            tree.addOnPreDrawListener(preDraw)
+            requestScan()
+        }
+
+        override fun onViewDetachedFromWindow(v: View) {
+            close()
+            if (home === this) home = null
+        }
+
+        fun requestScan() {
+            if (scheduled || hook == null || !decor.isAttachedToWindow) return
+            if (mode == PinnedPillPolicy.MODE_NATIVE && PinnedBarPillFeature.readMode(prefs) == mode) return
+            scheduled = true
+            decor.postOnAnimation(scan)
+        }
+
+        fun close() {
+            decor.removeCallbacks(scan)
+            decor.removeOnAttachStateChangeListener(this)
+            observer?.takeIf { it.isAlive }?.let {
+                it.removeOnGlobalLayoutListener(layout)
+                it.removeOnScrollChangedListener(scroll)
+                it.removeOnPreDrawListener(preDraw)
+            }
+            observer = null
+            restore()
+        }
+
+        private fun applyMode() {
+            val nextMode = PinnedBarPillFeature.readMode(prefs)
+            if (mode != nextMode) {
+                restore()
+                mode = nextMode
+            }
+            if (mode == PinnedPillPolicy.MODE_NATIVE) {
+                target = null
+                bar = null
+                return
+            }
+            val next = findOverlay()
+            if (target != next) {
+                restore()
+                target = next
+            }
+            val banner = next ?: return
+            if (mode == PinnedPillPolicy.MODE_FOLLOW_LIST) {
+                if (banner.host.isShown) hideOverlay(banner.host)
+                return
+            }
+            val anchor = decor.findViewWithTag<View>(CustomBottomBarFeature.FLOATING_BOTTOM_BAR_TAG)
+                ?.takeIf { it.isShown && it.height > 0 }
+            bar = anchor
+            if (anchor == null) {
+                restore()
+            } else if (banner.host.isShown) {
+                style(banner, anchor)
             }
         }
-        val labelsSnapshot = synchronized(labels) { labels.entries.map { it.key to it.value } }
-        labels.clear()
-        labelsSnapshot.forEach { (label, color) -> runCatching { label.setTextColor(color) } }
+
+        private fun findOverlay(): FoldBanner? {
+            // 8.0.80 MainUI#u0 给 native folder helper 传 j8f，j8g 是旁边的会话列表。
+            val host = decor.findViewById<View>(OVERLAY_HOST_ID) as? LinearLayout ?: return null
+            if (target?.host !== host && runCatching { host.resources.getResourceEntryName(host.id) }.getOrNull() != "j8f") {
+                return null
+            }
+            val parent = host.parent as? ViewGroup ?: return null
+            val list = parent.findViewById<View>(CONVERSATION_LIST_ID)?.takeIf { it.parent === parent } ?: return null
+            val row = host.findViewById<View>(BANNER_ROW_ID) as? LinearLayout ?: return null
+            val label = row.findViewById<View>(BANNER_LABEL_ID) as? TextView
+                ?: (0 until row.childCount).asSequence().map { row.getChildAt(it) }
+                    .filterIsInstance<TextView>().firstOrNull { PinnedPillPolicy.isPinnedBarText(it.text) }
+                ?: return null
+            if (label.text.isNullOrBlank()) return null
+            val divider = host.findViewById<View>(BANNER_DIVIDER_ID)
+            val key = "${host.javaClass.name}:${row.javaClass.name}:${label.javaClass.name}"
+            if (host.isShown && logged.add(key)) {
+                val path = generateSequence<View>(label) { it.parent as? View }
+                    .takeWhile { it !== decor }.map { it.javaClass.name }.toList()
+                logger("置顶折叠条：动态命中 label=${label.javaClass.name} root=${host.javaClass.name} " +
+                    "id=0x${host.id.toString(16)} depth=${path.size} path=${path.joinToString(" → ")}", null)
+            }
+            return FoldBanner(host, row, label, divider, list)
+        }
+
+        private fun hideOverlay(host: View) {
+            if (saved == null) saved = OriginalStyle(host)
+            if (host.visibility != View.GONE) host.visibility = View.GONE
+        }
+
+        private fun style(banner: FoldBanner, anchor: View) {
+            val host = banner.host
+            val params = host.layoutParams ?: return
+            val original = saved ?: OriginalStyle(host).also { saved = it }
+            val density = host.resources.displayMetrics.density
+            val percent = PinnedBarPillFeature.readWidth(prefs)
+            val minWidth = (banner.label.paint.measureText(banner.label.text.toString()) +
+                PinnedPillPolicy.HORIZONTAL_PADDING_DP * 2 * density).toInt()
+            val fixedChildren = (0 until banner.row.childCount).sumOf { index ->
+                val child = banner.row.getChildAt(index)
+                val childParams = child.layoutParams as? LinearLayout.LayoutParams
+                if (child === banner.label || childParams == null || childParams.weight > 0f) 0
+                else child.measuredWidth + childParams.leftMargin + childParams.rightMargin
+            }
+            val width = PinnedPillPolicy.widthFor(decor.width, percent, minWidth + fixedChildren)
+            if (params.width != width) {
+                params.width = width
+                host.layoutParams = params
+            }
+            val night = (host.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            val surface = if (night) darkSurface else lightSurface
+            val glass = floatingPrefs.getBoolean(FloatingBottomBarSettings.KEY_GLASS, FloatingBottomBarSettings.DEFAULT_GLASS)
+            val radius = FloatingBottomBarSettings.normalizeBlurRadius(floatingPrefs.getInt(
+                FloatingBottomBarSettings.KEY_BLUR_RADIUS, FloatingBottomBarSettings.DEFAULT_BLUR_RADIUS
+            )) * density
+            val blur = glass && Build.VERSION.SDK_INT >= 31 && radius > 0f && host.isHardwareAccelerated
+            val fill = surface.copy(alpha = if (blur) 0.4f else if (glass) 0.88f else 1f).toArgb()
+            if (original.pillBackground == null || original.fill != fill || original.blurRadius != radius ||
+                original.blurred != blur
+            ) {
+                original.fill = fill
+                original.blurRadius = radius
+                original.blurred = blur
+                val tint = GradientDrawable().apply {
+                    cornerRadius = PinnedPillPolicy.RADIUS_DP * density
+                    setColor(fill)
+                    setStroke(density.toInt().coerceAtLeast(1), if (night) 0x33FFFFFF else 0x14000000)
+                }
+                original.pillBackground = if (blur && Build.VERSION.SDK_INT >= 31) {
+                    FrostedPillDrawable(host, banner.list, tint, surface.copy(alpha = 0.88f).toArgb(), radius)
+                } else tint
+            }
+            if (host.background !== original.pillBackground) host.background = original.pillBackground
+            if (host.foreground != null) host.foreground = null
+            original.clearBannerChrome(banner)
+            if (host.width > 0) position(host, anchor)
+        }
+
+        private fun position(host: View, anchor: View) {
+            anchor.getLocationInWindow(barPosition)
+            host.getLocationInWindow(rowPosition)
+            decor.getLocationInWindow(decorPosition)
+            val gap = (PinnedPillPolicy.GAP_DP * host.resources.displayMetrics.density).toInt()
+            val left = decorPosition[0] + (decor.width - host.width) / 2
+            val top = PinnedPillPolicy.topAboveBar(barPosition[1], host.height, gap)
+            if (left != rowPosition[0] || top != rowPosition[1]) {
+                host.translationX += left - rowPosition[0]
+                host.translationY += top - rowPosition[1]
+                if (saved?.blurred == true) host.invalidate()
+            }
+        }
+
+        private fun restore() {
+            val original = saved ?: return
+            saved = null
+            val banner = target ?: return
+            val host = banner.host
+            if (original.pillBackground == null) {
+                if (host.visibility == View.GONE) host.visibility = original.visibility
+                return
+            }
+            val params = host.layoutParams
+            if (params != null && params.width != original.width) {
+                params.width = original.width
+                host.layoutParams = params
+            }
+            if (host.background === original.pillBackground) host.background = original.hostBackground
+            if (host.foreground == null) host.foreground = original.foreground
+            host.translationX = original.translationX
+            host.translationY = original.translationY
+            original.restoreBannerChrome()
+        }
+    }
+
+    private data class FoldBanner(
+        val host: LinearLayout,
+        val row: LinearLayout,
+        val label: TextView,
+        val divider: View?,
+        val list: View
+    )
+
+    private class OriginalStyle(host: View) {
+        val width = host.layoutParams?.width ?: ViewGroup.LayoutParams.MATCH_PARENT
+        val translationX = host.translationX
+        val translationY = host.translationY
+        val hostBackground: Drawable? = host.background
+        val foreground: Drawable? = host.foreground
+        val visibility = host.visibility
+        var fill = 0
+        var blurRadius = 0f
+        var blurred = false
+        var pillBackground: Drawable? = null
+        private val backgrounds = LinkedHashMap<View, Drawable>()
+        private var visibleDivider: View? = null
+
+        fun clearBannerChrome(banner: FoldBanner) {
+            for (view in listOfNotNull(banner.row, banner.row.parent as? View).filter { it !== banner.host }) {
+                val drawable = view.background ?: continue
+                backgrounds.putIfAbsent(view, drawable)
+                view.background = null
+            }
+            banner.divider?.takeIf { it.visibility == View.VISIBLE }?.let {
+                visibleDivider = it
+                it.visibility = View.INVISIBLE
+            }
+        }
+
+        fun restoreBannerChrome() {
+            backgrounds.forEach { (view, drawable) -> if (view.background == null) view.background = drawable }
+            visibleDivider?.takeIf { it.visibility == View.INVISIBLE }?.visibility = View.VISIBLE
+        }
+    }
+
+    @RequiresApi(31)
+    private class FrostedPillDrawable(
+        private val host: View,
+        private val source: View,
+        private val tint: GradientDrawable,
+        private val fallbackFill: Int,
+        radius: Float
+    ) : Drawable() {
+        private val blur = RenderNode("HchatPinnedPill").apply {
+            setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP))
+        }
+        private val inset = kotlin.math.ceil(radius * 2f).toInt()
+        private val clip = Path()
+        private val hostLocation = IntArray(2)
+        private val sourceLocation = IntArray(2)
+        private var captureFailed = false
+
+        override fun draw(canvas: Canvas) {
+            if (!captureFailed && canvas.isHardwareAccelerated && source.isShown && !bounds.isEmpty) {
+                val captured = runCatching { recordBackdrop() }.isSuccess
+                if (captured) {
+                    val save = canvas.save()
+                    canvas.clipPath(clip)
+                    canvas.translate((bounds.left - inset).toFloat(), (bounds.top - inset).toFloat())
+                    canvas.drawRenderNode(blur)
+                    canvas.restoreToCount(save)
+                } else {
+                    captureFailed = true
+                    tint.setColor(fallbackFill)
+                }
+            }
+            tint.draw(canvas)
+        }
+
+        private fun recordBackdrop() {
+            host.getLocationInWindow(hostLocation)
+            source.getLocationInWindow(sourceLocation)
+            val w = bounds.width() + 2 * inset
+            val h = bounds.height() + 2 * inset
+            blur.setPosition(0, 0, w, h)
+            val recording = blur.beginRecording(w, h)
+            try {
+                recording.translate(
+                    (sourceLocation[0] - hostLocation[0] - bounds.left + inset - source.scrollX).toFloat(),
+                    (sourceLocation[1] - hostLocation[1] - bounds.top + inset - source.scrollY).toFloat()
+                )
+                source.draw(recording)
+            } finally {
+                blur.endRecording()
+            }
+        }
+
+        override fun onBoundsChange(bounds: android.graphics.Rect) {
+            tint.bounds = bounds
+            val radius = bounds.height() / 2f
+            clip.reset()
+            clip.addRoundRect(android.graphics.RectF(bounds), radius, radius, Path.Direction.CW)
+        }
+
+        override fun setAlpha(alpha: Int) { tint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) { tint.colorFilter = colorFilter }
+        @Suppress("DEPRECATION")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     private companion object {
-        const val MAX_SCAN_VIEWS = 800
-        const val MAX_CONTAINER_DEPTH = 4
-        const val BAR_ANIMATION_MS = 180L
+        const val OVERLAY_HOST_ID = 0x7f0a4646
+        const val CONVERSATION_LIST_ID = 0x7f0a4647
+        const val BANNER_ROW_ID = 0x7f0a4e54
+        const val BANNER_LABEL_ID = 0x7f0a331a
+        const val BANNER_DIVIDER_ID = 0x7f0a6a96
     }
 }

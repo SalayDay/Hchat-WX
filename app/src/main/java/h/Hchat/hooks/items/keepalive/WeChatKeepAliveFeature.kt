@@ -8,9 +8,9 @@ class WeChatKeepAliveFeature : BaseFeature() {
 
     override fun name(): String = "微信强保活"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(WeChatKeepAliveSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        WeChatKeepAliveSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         WeChatKeepAliveRuntime.apply(context.hostContext(), context.moduleContext())

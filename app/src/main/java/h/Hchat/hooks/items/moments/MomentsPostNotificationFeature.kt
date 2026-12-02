@@ -36,9 +36,9 @@ class MomentsPostNotificationFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈发布通知"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsPostNotificationSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsPostNotificationSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = MomentsPostNotificationRuntime(context, ::logError).also { it.start() }

@@ -1,6 +1,7 @@
 package h.Hchat.hooks.items.theme
 
 import android.content.Context
+import h.Hchat.BuildConfig
 import h.Hchat.event.Events
 import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.FeatureContext
@@ -37,9 +38,9 @@ class ThemePackFeature : BaseFeature() {
 
     override fun name(): String = "主题包"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(ThemePackSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        ThemePackSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         bridgeReady = ActivityResultBridge.install(context, ::logFeatureError)
@@ -58,6 +59,22 @@ class ThemePackFeature : BaseFeature() {
         const val PICK_REQUEST_CODE = 0x484303
         internal const val MANIFEST = "manifest.json"
         internal const val THEMES_DIR = "themes"
+
+        /** v2：manifest 声明 schema 与被包含的美化功能，便于跨版本预览与拒收。 */
+        internal const val SCHEMA = 2
+
+        /**
+         * 声明本包覆盖的美化功能。实际导出的仍是整个配置目录；这里只是清单，
+         * 新增功能时追加即可，不需要改导出逻辑。
+         */
+        internal val EXPORTED_FEATURES = listOf(
+            "theme_pack", "global_background", "global_font", "global_accent_color",
+            "home_text_color", "home_card_style", "chat_immersion", "message_bubble",
+            "message_text_color", "chat_footer_beautify", "menu_style", "chat_time_style",
+            "round_avatar", "hide_chat_avatar", "custom_friend_avatar", "chat_purify",
+            "custom_bottom_bar", "floating_bottom_bar", "bottom_bar_auto_hide",
+            "pinned_bar_pill", "bottom_bar_style"
+        )
     }
 }
 
@@ -82,8 +99,10 @@ object ThemePackManager {
         ZipOutputStream(target.outputStream().buffered()).use { zip ->
             val manifest = JSONObject().apply {
                 put("package", context.packageName)
+                put("module", BuildConfig.APPLICATION_ID)
                 put("createdAt", System.currentTimeMillis())
-                put("schema", 1)
+                put("schema", ThemePackFeature.SCHEMA)
+                put("features", org.json.JSONArray(ThemePackFeature.EXPORTED_FEATURES))
             }
             zip.putNextEntry(ZipEntry(ThemePackFeature.MANIFEST))
             zip.write(manifest.toString().toByteArray())
@@ -103,8 +122,14 @@ object ThemePackManager {
         null
     }
 
-    /** 把主题包写回配置目录；返回成功写入的文件数。 */
+    /** 把主题包写回配置目录；返回成功写入的文件数，-1 表示被拒收。 */
     fun import(context: Context, uri: android.net.Uri): Int {
+        // 先完整校验 manifest，通过后才写入，避免半残覆盖。
+        val rejection = manifestRejection(context, uri)
+        if (rejection != null) {
+            HLog.e("$TAG 拒绝导入主题包: $rejection")
+            return -1
+        }
         val root = HchatStorage.storageDir(context)
         var written = 0
         runCatching {
@@ -127,6 +152,44 @@ object ThemePackManager {
         }
         return written
     }
+
+    /**
+     * 返回非空字符串表示拒收原因。
+     *
+     * 包名同时放行実例包名（微信主进程里就是 com.tencent.mm）与模块自身包名：
+     * 导出时写的是 context.packageName，两者都可能出现，不能只认一个。
+     */
+    private fun manifestRejection(context: Context, uri: android.net.Uri): String? = runCatching {
+        var text: String? = null
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            ZipInputStream(input.buffered()).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    if (!entry.isDirectory && entry.name.replace('\\', '/') == ThemePackFeature.MANIFEST) {
+                        text = zip.readBytes().toString(Charsets.UTF_8)
+                        break
+                    }
+                    zip.closeEntry()
+                }
+            }
+        }
+        val raw = text ?: return@runCatching null
+        val json = JSONObject(raw)
+        val schema = json.optInt("schema", 1)
+        if (schema > ThemePackFeature.SCHEMA) {
+            return@runCatching "schema=$schema 高于当前模块支持的 ${ThemePackFeature.SCHEMA}，请先升级 Hchat"
+        }
+        val declared = listOf(
+            json.optString("package", ""),
+            json.optString("module", "")
+        ).filter { it.isNotEmpty() }
+        if (declared.isEmpty()) return@runCatching null
+        val accepted = setOf(context.packageName, BuildConfig.APPLICATION_ID)
+        if (declared.none { it in accepted }) {
+            return@runCatching "来源包名不匹配: ${declared.joinToString()}"
+        }
+        null
+    }.getOrElse { "无法读取 manifest: ${it.message}" }
 
     /**
      * 主题包条目白名单规则（纯字符串判断，便于 JVM 回归）。

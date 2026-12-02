@@ -42,9 +42,9 @@ class QuickContactEditFeature : BaseFeature() {
 
     override fun name(): String = "快捷设置备注和标签"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(QuickContactEditSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        QuickContactEditSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = QuickContactEditRuntime(context, ::logFeatureError)

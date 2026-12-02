@@ -51,9 +51,9 @@ class SwipeQuoteFeature : BaseFeature() {
 
     override fun name(): String = "滑动手势"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(SwipeQuoteSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        SwipeQuoteSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         adapter = SwipeQuoteAdapter(context, ::logFeatureError)

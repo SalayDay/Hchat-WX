@@ -28,32 +28,40 @@ class FeatureManager {
 
     fun installAll(context: FeatureContext) {
         val termsAccepted = TermsGate.isAccepted(context.configStore())
-        val initializedFeatures = ArrayList<Feature>()
-        for (feature in features) {
-            val displayName = safeName(feature)
-            if (!termsAccepted && feature.featureId() != SettingsFeature.ID) {
-                continue
+        val globalConfig = runCatching { context.configStore().getGlobalPrefs().all }
+            .onFailure { HLog.e("$TAG 全局配置读取失败", it) }.getOrNull()
+        val startupFeatures = features.filter { termsAccepted || it.featureId() == SettingsFeature.ID }
+        val enabledFeatures = startupFeatures.filter { feature ->
+            FeatureStartupPolicy.isInfrastructure(feature.featureId()) ||
+                (globalConfig != null && runCatching { FeatureStartupPolicy.enabled(feature, context, globalConfig) }
+                    .onFailure { HLog.e("$TAG 开关读取失败，跳过 ${safeName(feature)}", it) }
+                    .getOrDefault(false))
+        }
+
+        // Settings descriptors are metadata and remain available when a feature is disabled;
+        // registration itself does not instantiate or initialize its runtime.
+        for (feature in startupFeatures) {
+            if (!termsAccepted && feature.featureId() != SettingsFeature.ID) continue
+            try {
+                feature.settingsProviders().forEach(context.uiRegistry()::registerProvider)
+            } catch (e: Throwable) {
+                HLog.e("$TAG 设置元数据注册失败: ${safeName(feature)}", e)
             }
+        }
+        val initializedIds = HashSet<String>()
+        for (feature in enabledFeatures) {
+            val displayName = safeName(feature)
             try {
                 feature.onInit(context)
-                initializedFeatures.add(feature)
-                // 功能类的运行时名（release 下已被 R8 改短），供反检测过滤自身栈帧。
+                initializedIds.add(feature.featureId())
                 SelfFrameRegistry.register(feature.javaClass)
             } catch (e: Throwable) {
                 HLog.e("$TAG onInit 失败: $displayName, error=$e", e)
             }
         }
-
-        for (feature in initializedFeatures) {
+        for (feature in enabledFeatures) {
+            if (feature.featureId() !in initializedIds) continue
             val displayName = safeName(feature)
-            try {
-                if (!feature.isEnabled(context)) {
-                    continue
-                }
-            } catch (e: Throwable) {
-                HLog.e("$TAG isEnabled 检查异常，默认启用: $displayName", e)
-            }
-
             try {
                 feature.install(context)
                 installedFeatures.add(feature)

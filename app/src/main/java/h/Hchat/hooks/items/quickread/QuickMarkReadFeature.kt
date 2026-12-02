@@ -28,12 +28,13 @@ class QuickMarkReadFeature : BaseFeature() {
 
     override fun name(): String = "快捷已读"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(QuickMarkReadSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        QuickMarkReadSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         QuickMarkReadRuntime.install(context)
+        if (!QuickMarkReadRuntime.isDragEnabled(context.hostContext())) return
         val controller = QuickMarkReadDragController(context.hostClassLoader(), ::logError)
         dragController = controller
         controller.install()

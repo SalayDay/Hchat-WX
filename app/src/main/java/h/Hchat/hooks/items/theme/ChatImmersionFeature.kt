@@ -6,7 +6,6 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
-import android.graphics.drawable.GradientDrawable
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -65,9 +64,12 @@ class ChatImmersionFeature : BaseFeature() {
 
     override fun name(): String = "聊天沉浸式"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(ChatImmersionSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(ChatImmersionSettingsProvider())
+
+    override fun isEnabled(context: FeatureContext): Boolean = context.configStore().getBoolean(
+        ID, KEY_ENABLED, DEFAULT_ENABLED
+    )
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         // 安装结果一律走 boot 缓冲：功能在启动期安装，而日志采集通常是之后才打开。
@@ -114,6 +116,20 @@ private class ChatImmersionRuntime(
 
     private val originals = Collections.synchronizedMap(WeakHashMap<View, Drawable?>())
     private val originalAlphas = Collections.synchronizedMap(WeakHashMap<View, Float>())
+    /** View 背景操作前的 elevation / visibility / stateListAnimator，关闭时原样恢复。 */
+    private val originalViewStates = Collections.synchronizedMap(WeakHashMap<View, OriginalViewState>())
+    private data class OriginalViewState(
+        val elevation: Float,
+        val translationZ: Float,
+        val visibility: Int,
+        val stateListAnimator: android.animation.StateListAnimator?,
+        val outlineProvider: android.view.ViewOutlineProvider?,
+        val foreground: Drawable?
+    )
+    /** 系统状态栏「对比度强制」原始值（API 29+）。 */
+    private val originalContrastEnforced = Collections.synchronizedMap(WeakHashMap<Activity, Boolean>())
+    /** 已输出的顶部占位 View 诊断，避免每帧刷屏。 */
+    private val topPlaceholderLogged = Collections.synchronizedSet(HashSet<String>())
     private val layoutListeners = Collections.synchronizedMap(
         WeakHashMap<View, WeakReference<ViewTreeObserver.OnGlobalLayoutListener>>()
     )
@@ -162,14 +178,19 @@ private class ChatImmersionRuntime(
             logger("聊天沉浸式：找不到 ${ChatImmersionFeature.BASE_ACTIVITY}", null)
             return false
         }
-        val method = KavaReflector.findMethodRecursive(baseActivity, "onResume")
+        val resume = KavaReflector.findMethodRecursive(baseActivity, "onResume")
             ?: run {
                 logger("聊天沉浸式：${ChatImmersionFeature.BASE_ACTIVITY} 没有 onResume", null)
                 return false
             }
+        val focusChanged = KavaReflector.findMethodRecursive(baseActivity, "onWindowFocusChanged", java.lang.Boolean.TYPE)
         return runCatching {
-            HookRegistry.get().hook(method, ResumeHooker(this))
+            HookRegistry.get().hook(resume, ResumeHooker(this))
             installed = true
+            if (focusChanged != null) {
+                runCatching { HookRegistry.get().hook(focusChanged, WindowFocusHooker(this)) }
+                    .onFailure { logger("聊天沉浸式：窗口焦点 Hook 安装失败", it) }
+            }
             logger(
                 "聊天沉浸式：已挂载 ${ChatImmersionFeature.BASE_ACTIVITY}#onResume，开关 " +
                     "${if (enabled()) "开" else "关"}；标题栏=ActionBarContainer→Toolbar，" +
@@ -193,14 +214,54 @@ private class ChatImmersionRuntime(
         }
     }
 
+    private class WindowFocusHooker(private val runtime: ChatImmersionRuntime) : XposedInterface.Hooker {
+        override fun intercept(chain: XposedInterface.Chain): Any? {
+            val result = chain.proceed()
+            val activity = chain.thisObject as? Activity ?: return result
+            if (chain.args.firstOrNull() == true) runtime.onWindowFocusChanged(activity)
+            return result
+        }
+    }
+
+    private fun onWindowFocusChanged(activity: Activity) {
+        if (!installed || activity.isFinishing || activity.isDestroyed) return
+        val decor = activeDecors[activity]?.get() ?: return
+        decor.post {
+            if (installed) runCatching { applyTo(activity, decor) }
+                .onFailure { logger("聊天沉浸式：焦点恢复应用失败", it) }
+        }
+    }
+
     private fun onActivityResumed(activity: Activity) {
         val decor = activity.window?.decorView as? ViewGroup ?: return
         activeDecors[activity] = WeakReference(decor)
         decor.post {
+            if (!installed) return@post
             runCatching { applyTo(activity, decor) }.onFailure {
                 logger("聊天沉浸式：应用失败 (${activity.javaClass.name})", it)
             }
         }
+    }
+
+    /**
+     * 立即写入窗口级沉浸参数：
+     * - statusBarColor 与标题栏同色；
+     * - API 29+ 关闭系统「状态栏对比度强制」，去掉自带半透明灰膜；
+     * - 关闭开关时逐项还原。
+     */
+    private fun applyStatusBarImmediately(activity: Activity, window: Window, color: Int?) {
+        if (color == null) return
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                synchronized(originalContrastEnforced) {
+                    if (!originalContrastEnforced.containsKey(activity)) {
+                        originalContrastEnforced[activity] = window.isStatusBarContrastEnforced
+                    }
+                }
+                window.isStatusBarContrastEnforced = false
+            }
+            applyStatusBar(activity, color)
+        }.onFailure { logger("聊天沉浸式：状态栏即时同步失败", it) }
     }
 
     fun destroy() {
@@ -219,6 +280,9 @@ private class ChatImmersionRuntime(
             reapplyScheduled.clear()
             originalStatusBarColors.clear()
             originalLightStatusBar.clear()
+            originalViewStates.clear()
+            originalContrastEnforced.clear()
+            topPlaceholderLogged.clear()
             sampledColors.clear()
         }
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) restoreAll.run()
@@ -246,26 +310,28 @@ private class ChatImmersionRuntime(
             restore(activity, decor)
             return
         }
-        if (activity.isFinishing) return
-        val hits = clearBars(activity, decor)
-        // 真正的沉浸：状态栏与页面同色、标题栏加同色渐变遮罩，标题文字始终有底色，
-        // 不是把栏清成透明让文字直接压在内容上。
-        //
-        // 取色优先"真采样"：把 decor 在标题栏正下方渲染一行像素出来读。
-        // 之前的取色是"找面积最大的不透明背景视图"，但首页/联系人/设置页真正的可见底色
-        // 往往在更深一层的列表容器上（或由父容器叠出来的效果），于是状态栏取到的
-        // #ededed 与下面内容并不一致，表现为顶部一条明显不同的色带。
-        val pageColor = synchronized(sampledColors) { sampledColors[activity] }
-            ?: (sampleContentColor(activity, decor) ?: pageBackgroundColor(activity, decor))
-                .also { color -> synchronized(sampledColors) { sampledColors[activity] = color } }
+        if (activity.isFinishing || activity.isDestroyed) return
+        val window = activity.window ?: return
         val chatPage = isChattingPage(activity, decor)
-        applyStatusBar(activity, pageColor)
-        if (!chatPage) {
-            applyTitleScrim(activity, decor, pageColor)
+        // 先在背景尚未被本模块改写前采样顶栏，避免拿到上次缓存的旧沉浸色。
+        val titleColor = if (chatPage) sampleChatTitleBarColor(activity, decor) else null
+        val pageColor = if (chatPage) {
+            titleColor ?: window.statusBarColor.takeIf { Color.alpha(it) == 255 }
+                ?: pageBackgroundColor(activity, decor)
+        } else if (activity.javaClass.simpleName == "MainSettingsUI") {
+            settingsPageColor(activity)
+        } else {
+            visibleBarColor(activity, decor) ?: pageBackgroundColor(activity, decor)
         }
-        // 聊天页「独立沉浸」：不铺标题遮罩，标题栏与输入面板只做清底，
-        // 让壁纸/内容直接透到状态栏，不需要先开「全局背景」。
-        if (globalBackgroundActive()) {
+        val opaqueColor = pageColor or 0xFF000000.toInt()
+        if (!chatPage) sampledColors[activity] = opaqueColor
+        val hits = applyBars(activity, decor, if (chatPage) titleColor else opaqueColor, flatPage = !chatPage)
+        // WeChat owns a status-bar spacer at screen y=0 on both chat and normal pages.
+        // Tint it after sampling but before applying window color to avoid the split strip.
+        syncTopPlaceholder(activity, decor, opaqueColor)
+        applyStatusBarImmediately(activity, window, opaqueColor)
+        val backgroundActive = globalBackgroundActive()
+        if (backgroundActive) {
             if (chatPage) hideChatWallpapers(activity, decor)
             ThemeViewSurfaces.clearOpaqueBackdrops(
                 activity,
@@ -279,25 +345,19 @@ private class ChatImmersionRuntime(
             "聊天沉浸式：${activity.javaClass.simpleName} 命中标题栏/输入面板 " +
                 "${hits.first}/${hits.second} 个；状态栏已按" +
                 (if (chatPage) "聊天页独立沉浸" else "页面底色沉浸") +
-                "（#${Integer.toHexString(pageColor and 0xFFFFFF)}，取色=$colorSource）；" +
-                "标题遮罩=" + (if (chatPage) "跳过（让壁纸透出）" else "已应用") +
+                "（#${Integer.toHexString(opaqueColor and 0xFFFFFF)}，取色=$colorSource）；" +
+                (if (chatPage) "聊天标题栏配色" else "标题栏采用纯色") +
                 "；页面背景层=" +
-                (if (globalBackgroundActive()) "已透明（全局背景已开启）" else "保留（全局背景未开启）")
+                (if (backgroundActive) "已透明（全局背景已开启）" else "保留（全局背景未开启）")
         )
     }
 
-    /**
-     * 是否为聊天页。
-     *
-     * 聊天页的沉浸与其它页面不同：它自带壁纸层（`ChattingImageBGView`），不能再铺
-     * 同色渐变遮罩——铺了就把壁纸盖住，看起来像"顶部一条死板的色带"。所以这里识别
-     * 聊天页，改为"只清底、不遮罩、状态栏取壁纸色"的独立沉浸。
-     */
+    /** 聊天页以标题栏为取色基准，聊天壁纸仍由全局背景设置决定。 */
     private fun isChattingPage(activity: Activity, decor: ViewGroup): Boolean {
         if (activity.javaClass.name.startsWith("com.tencent.mm.ui.chatting.")) return true
         var found = false
         traverse(decor) { view ->
-            if (found) return@traverse
+            if (found || !view.isShown) return@traverse
             val name = view.javaClass.name
             if (name == "com.tencent.mm.ui.chatting.ChattingImageBGView" ||
                 name.contains("ChattingUI") ||
@@ -310,40 +370,188 @@ private class ChatImmersionRuntime(
     }
 
     /**
-     * 真采样：把 decor 在「标题栏底部下方几像素」处渲染成 1 行像素，直接读颜色。
-     *
-     * 为什么不用"面积最大的不透明背景视图"：首页/联系人/设置页的可见底色常常是
-     * 列表容器叠在父容器上的效果，最大面积的那个视图取到的颜色与真正显示出来的
-     * 颜色并不一致，结果状态栏/标题遮罩与下面内容之间出现一条色带。
-     *
-     * 成本控制：只画 4x1 的位图、并用 canvas.translate 把目标行移到 y=0，
-     * 由 Skia 按 clip 丢弃大部分绘制；每次 onResume 只做一次，失败即回退旧逻辑。
+     * 微信自带的状态栏占位 View 位于屏幕坐标 y=0，高度通常等于系统 status bar inset。
+     * 只命中高度接近状态栏、顶边精确位于 y=0 的视图，并保留原始状态供关闭时恢复。
      */
-    private fun sampleContentColor(activity: Activity, decor: ViewGroup): Int? {
-        return runCatching {
-            if (decor.width <= 0 || decor.height <= 0) return null
-            val decorLocation = IntArray(2)
-            decor.getLocationOnScreen(decorLocation)
-            val screenHeight = activity.resources.displayMetrics.heightPixels
-            val probe = titleBarBottomOnScreen(decor, screenHeight)?.plus(6)
-                ?: (decorLocation[1] + decor.statusBarHeightApprox() + 24)
-            val localY = probe - decorLocation[1]
-            if (localY <= 0 || localY >= decor.height) return null
-            val bitmap = android.graphics.Bitmap.createBitmap(
-                4, 1, android.graphics.Bitmap.Config.ARGB_8888
-            )
-            try {
-                val canvas = android.graphics.Canvas(bitmap)
-                canvas.translate(-(decor.width / 2f - 2f), -localY.toFloat())
-                decor.draw(canvas)
-                val color = bitmap.getPixel(2, 0)
-                if (Color.alpha(color) < 0xF0) return null
-                colorSource = "pixel@${localY}"
-                color
-            } finally {
-                bitmap.recycle()
+    private fun syncTopPlaceholder(activity: Activity, decor: ViewGroup, pageColor: Int) {
+        val expected = if (android.os.Build.VERSION.SDK_INT >= 30) {
+            decor.rootWindowInsets?.getInsets(android.view.WindowInsets.Type.statusBars())?.top
+        } else {
+            null
+        } ?: decor.statusBarHeightApprox()
+        if (expected <= 0) return
+        val minHeight = (expected * 0.65f).toInt().coerceAtLeast(1)
+        val maxHeight = (expected * 1.45f).toInt().coerceAtLeast(minHeight)
+        val location = IntArray(2)
+        traverse(decor) { view ->
+            if (view === decor || !view.isShown || view.width <= 0 || view.height !in minHeight..maxHeight) {
+                return@traverse
             }
-        }.getOrNull()
+            view.getLocationOnScreen(location)
+            if (location[1] != 0) return@traverse
+            val name = view.javaClass.name
+            val simpleName = view.javaClass.simpleName
+            val namedSpacer = simpleName.contains("StatusBar", true) ||
+                simpleName.contains("FitSystemWindow", true) ||
+                simpleName.contains("StatusBarHeight", true)
+            val hasSolidBackground = (view.background as? ColorDrawable)?.let { Color.alpha(it.color) >= 0xF0 } == true
+            // 类名优先；微信改名后的匿名占位可能既没有语义类名、背景也不是纯色
+            // （渐变/半透明）。此时退化为「y=0 + 状态栏高度 + 满宽 + 非容器」的几何判定，
+            // 否则占位 View 不会被染色，切 tab 后就会和 statusBarColor 出现色差断层。
+            val geometryMatch = !(view is ViewGroup) &&
+                view.width >= decor.width * 0.95f &&
+                view.height <= maxHeight
+            if (!namedSpacer && !hasSolidBackground && !geometryMatch) return@traverse
+            if (view.width < decor.width * 0.8f || view.isClickable) return@traverse
+            if (!namedSpacer && view is ViewGroup && view.childCount != 0) return@traverse
+            tintTopSurface(view, pageColor)
+            dropDividerBelow(view)
+            if (topPlaceholderLogged.add(name)) {
+                logger(
+                    "聊天沉浸式：已同步顶部占位 View ${view.javaClass.name}（y=0 h=${view.height} " +
+                        "statusBar=$expected 色=#${Integer.toHexString(pageColor and 0xFFFFFF)}）",
+                    null
+                )
+            }
+        }
+    }
+
+    /** Clear toolbar shadow/foreground divider; original outline and foreground are restored later. */
+    private fun clearBarShadow(view: View) {
+        rememberViewState(view)
+        runCatching {
+            view.elevation = 0f
+            view.translationZ = 0f
+            view.stateListAnimator = null
+            view.outlineProvider = null
+            view.foreground = null
+        }.onFailure { logger("聊天沉浸式：清除顶栏阴影失败 (${view.javaClass.name})", it) }
+    }
+
+    private fun rememberViewState(view: View) {
+        synchronized(originals) {
+            if (!originals.containsKey(view)) originals[view] = view.background
+        }
+        synchronized(originalViewStates) {
+            if (!originalViewStates.containsKey(view)) {
+                originalViewStates[view] = OriginalViewState(
+                    elevation = view.elevation,
+                    translationZ = view.translationZ,
+                    visibility = view.visibility,
+                    stateListAnimator = view.stateListAnimator,
+                    outlineProvider = view.outlineProvider,
+                    foreground = view.foreground
+                )
+            }
+        }
+    }
+
+    /** 把标题栏内部面积足够大的纯色容器同步成顶栏色，不清成透明留下子视图色块。 */
+    private fun tintOpaqueBarContainers(root: View, color: Int) {
+        val barWidth = root.width
+        val barHeight = root.height
+        if (barWidth <= 0 || barHeight <= 0) return
+        fun visit(view: View) {
+            if (view !is ViewGroup || view.visibility != View.VISIBLE) return
+            val bg = view.background
+            if (bg != null && bg.opacity == android.graphics.PixelFormat.OPAQUE &&
+                view.width > 0 && view.height > 0 &&
+                view.width.toLong() * view.height * 2 >= barWidth.toLong() * barHeight
+            ) {
+                tintTopSurface(view, color)
+            }
+            for (i in 0 until view.childCount) visit(view.getChildAt(i))
+        }
+        visit(root)
+    }
+
+    private fun tintTopSurface(view: View, color: Int) {
+        rememberViewState(view)
+        // Assign a new drawable so the cached original is never mutated in place.
+        if ((view.background as? ColorDrawable)?.color != color) view.background = ColorDrawable(color)
+        if (view.stateListAnimator != null) view.stateListAnimator = null
+        if (view.elevation != 0f) view.elevation = 0f
+        if (view.translationZ != 0f) view.translationZ = 0f
+    }
+
+    /** 隐藏紧贴栏底的纯色细线，保留其在布局里的空间。 */
+    private fun dropDividerBelow(bar: View) {
+        val parent = bar.parent as? ViewGroup ?: return
+        val maxDivider = (2f * bar.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+        for (index in 0 until parent.childCount) {
+            val child = parent.getChildAt(index)
+            if (child.visibility != View.VISIBLE || child.isClickable || child is ViewGroup) continue
+            if (child.height !in 1..maxDivider || child.width < bar.width * 0.8f) continue
+            if (child.top !in bar.bottom - maxDivider..bar.bottom || child.background !is ColorDrawable) continue
+            rememberViewState(child)
+            child.visibility = View.INVISIBLE
+        }
+    }
+
+    /**
+     * 在聊天页标题栏容器上直接取可见像素；优先读纯色背景，否则软件渲染容器中心点。
+     * 必须在 applyBars 之前执行，避免采到已替换的背景。
+     */
+    private fun sampleChatTitleBarColor(activity: Activity, decor: ViewGroup): Int? {
+        val screenHeight = activity.resources.displayMetrics.heightPixels
+        if (screenHeight <= 0) return null
+        val location = IntArray(2)
+        var result: Int? = null
+        var toolbarFound = false
+        traverse(decor) { view ->
+            if (toolbarFound || !view.isShown || view.width <= 0 || view.height <= 0) return@traverse
+            val toolbar = view.javaClass.name == ThemeSurfacePolicy.APPCOMPAT_TOOLBAR
+            if (result != null && !toolbar) return@traverse
+            view.getLocationOnScreen(location)
+            val top = location[1]
+            val bottom = top + view.height
+            if (ThemeSurfacePolicy.classifyChatBar(view.javaClass.name, top, bottom, screenHeight)
+                != ThemeSurfacePolicy.KIND_TITLE_BAR) return@traverse
+            val direct = (view.background as? ColorDrawable)?.color
+            if (direct != null && Color.alpha(direct) >= 0xF0) {
+                colorSource = "chat-title:${view.javaClass.simpleName}"
+                result = direct or 0xFF000000.toInt()
+                toolbarFound = toolbar
+            }
+        }
+        return result
+    }
+
+    /**
+     * 读取当前**真正显示在最上层**的标题栏纯色，取代原来的 pixel@y 像素采样。
+     *
+     * 像素采样在深色模式下会读到过渡帧的 #d3d3d3，且每次 onResume 都要软件渲染一次
+     * decor；这里改为只读 `ColorDrawable`：命中第一个可见的 `ActionBarContainer` /
+     * `Toolbar` 即可，取不到就交给调用方按深浅色常量兜底，颜色绝对稳定、零闪烁。
+     */
+    private fun visibleBarColor(activity: Activity, decor: ViewGroup): Int? {
+        val location = IntArray(2)
+        var best: Int? = null
+        var bestTop = Int.MAX_VALUE
+        traverse(decor) { view ->
+            if (view === decor || !view.isShown || view.visibility != View.VISIBLE) return@traverse
+            if (view.width <= 0 || view.height <= 0) return@traverse
+            val name = view.javaClass.name
+            val isBar = name == ThemeSurfacePolicy.APPCOMPAT_TOOLBAR ||
+                name.endsWith("ActionBarContainer")
+            if (!isBar) return@traverse
+            val color = (view.background as? ColorDrawable)?.color ?: return@traverse
+            if (Color.alpha(color) < 0xF0) return@traverse
+            view.getLocationOnScreen(location)
+            if (location[1] < bestTop) {
+                bestTop = location[1]
+                best = color or 0xFF000000.toInt()
+            }
+        }
+        val found = best
+        if (found != null) {
+            colorSource = "bar:${activity.javaClass.simpleName}"
+            return found
+        }
+        val night = (activity.resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        colorSource = "solid-fallback:${if (night) "dark" else "light"}"
+        return if (night) DARK_BAR else LIGHT_PAGE
     }
 
     /** 找到标题栏容器的屏幕底部 y；找不到返回 null。 */
@@ -352,7 +560,9 @@ private class ChatImmersionRuntime(
         val location = IntArray(2)
         var bottom: Int? = null
         traverse(decor) { view ->
-            if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return@traverse
+            if (!view.isShown || view.visibility != View.VISIBLE ||
+                view.width <= 0 || view.height <= 0
+            ) return@traverse
             view.getLocationOnScreen(location)
             val top = location[1]
             val viewBottom = top + view.height
@@ -383,6 +593,22 @@ private class ChatImmersionRuntime(
      * 2. 取不到再读主题 `windowBackground`；
      * 3. 最后按深色模式回退。
      */
+    private fun settingsPageColor(activity: Activity): Int {
+        val content = activity.findViewById<ViewGroup>(android.R.id.content)
+        for (view in listOfNotNull(content?.getChildAt(0), content)) {
+            val current = view.background as? ColorDrawable
+            val saved = originals[view] as? ColorDrawable
+            val color = current?.color?.takeIf { Color.alpha(it) == 255 }
+                ?: saved?.color?.takeIf { Color.alpha(it) == 255 }
+                ?: continue
+            colorSource = "settings-root:${view.javaClass.simpleName}"
+            return color
+        }
+        val nightMode = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        colorSource = "settings-fallback"
+        return if (nightMode == Configuration.UI_MODE_NIGHT_YES) 0xFF111111.toInt() else LIGHT_PAGE
+    }
+
     private fun pageBackgroundColor(activity: Activity, decor: ViewGroup): Int {
         val screenHeight = activity.resources.displayMetrics.heightPixels
         val location = IntArray(2)
@@ -431,41 +657,6 @@ private class ChatImmersionRuntime(
             Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         colorSource = "fallback"
         return if (night) DARK_PAGE else LIGHT_PAGE
-    }
-
-    /**
-     * 给标题栏容器加一层「页面底色 → 透明」的竖向渐变。
-     *
-     * 上层保持不透明，保证状态栏区域与标题文字有稳定底色；向下渐隐，聊天内容再
-     * 从底下透出来，形成滚动沉浸感，而不是整条透明导致标题突兀。
-     */
-    private fun applyTitleScrim(activity: Activity, decor: ViewGroup, pageColor: Int) {
-        val screenHeight = activity.resources.displayMetrics.heightPixels
-        if (screenHeight <= 0) return
-        val location = IntArray(2)
-        traverse(decor) { view ->
-            if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return@traverse
-            view.getLocationOnScreen(location)
-            val top = location[1]
-            val bottom = top + view.height
-            if (ThemeSurfacePolicy.classifyChatBar(view.javaClass.name, top, bottom, screenHeight)
-                != ThemeSurfacePolicy.KIND_TITLE_BAR
-            ) return@traverse
-            // 朋友圈/列表的「下拉刷新圈」通常就挂在这块顶栏容器里。给它铺一层不透明渐变，
-            // 刷新指示器就会被自己的背景盖住（表现为“刷新的圈被顶栏遮挡”）。
-            if (hostsRefreshIndicator(view)) {
-                logOnce("聊天沉浸式：${activity.javaClass.simpleName} 顶栏含下拉刷新指示器，跳过标题遮罩")
-                return@traverse
-            }
-            val opaque = Color.argb(0xFF, Color.red(pageColor), Color.green(pageColor), Color.blue(pageColor))
-            val fading = Color.argb(0x8C, Color.red(pageColor), Color.green(pageColor), Color.blue(pageColor))
-            val scrim = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(opaque, fading))
-            // 复用同一份 originals：还原时仍然写回微信原始背景。
-            synchronized(originals) {
-                if (!originals.containsKey(view)) originals[view] = view.background
-            }
-            runCatching { view.background = scrim }
-        }
     }
 
     /**
@@ -545,14 +736,24 @@ private class ChatImmersionRuntime(
     }
 
     /** @return 标题栏 / 输入面板 命中的栏数量。 */
-    private fun clearBars(activity: Activity, decor: ViewGroup): Pair<Int, Int> {
+    private fun applyBars(
+        activity: Activity,
+        decor: ViewGroup,
+        titleColor: Int?,
+        flatPage: Boolean
+    ): Pair<Int, Int> {
         val screenHeight = activity.resources.displayMetrics.heightPixels
         if (screenHeight <= 0) return 0 to 0
         var titleBars = 0
         var footers = 0
         val location = IntArray(2)
         traverse(decor) { view ->
-            if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) {
+            // 只处理当前真正显示在最上层的标题栏：LauncherUI 会把首页与聊天页的
+            // ActionBar 都留在树里（只是隐藏），不过滤就会出现「命中 4/1 个」的假计数，
+            // 并把颜色写到用户看不见的那一条上。
+            if (!view.isShown || view.visibility != View.VISIBLE ||
+                view.width <= 0 || view.height <= 0 || view.alpha < 0.85f
+            ) {
                 return@traverse
             }
             view.getLocationOnScreen(location)
@@ -565,14 +766,23 @@ private class ChatImmersionRuntime(
                 screenHeight
             )) {
                 ThemeSurfacePolicy.KIND_TITLE_BAR -> {
-                    // 同 applyTitleScrim：顶栏里挂着下拉刷新指示器时不要动它的背景，
-                    // 否则刷新圈会被清成与页面同色而看不见。
-                    if (hostsRefreshIndicator(view)) return@traverse
-                    ThemeViewSurfaces.clearOpaqueBarContainers(
-                        view,
-                        originals,
-                        context.hostClassLoader()
-                    )
+                    if (titleColor == null || hostsRefreshIndicator(view)) return@traverse
+                    tintOpaqueBarContainers(view, titleColor)
+                    tintTopSurface(view, titleColor)
+                    dropDividerBelow(view)
+                    if (flatPage) {
+                        clearBarShadow(view)
+                        val parent = view.parent as? ViewGroup
+                        if (parent != null && parent !== decor && parent.isShown &&
+                            parent.id != android.R.id.content && !hostsRefreshIndicator(parent)
+                        ) {
+                            clearBarShadow(parent)
+                            if (parent.height <= view.height * 2) {
+                                tintTopSurface(parent, titleColor)
+                                dropDividerBelow(parent)
+                            }
+                        }
+                    }
                     titleBars++
                 }
                 ThemeSurfacePolicy.KIND_FOOTER -> {
@@ -629,6 +839,31 @@ private class ChatImmersionRuntime(
 
     private fun restore(activity: Activity, decor: ViewGroup) {
         restoreStatusBar(activity)
+        // 恢复系统状态栏「对比度强制」原值。
+        val window = activity.window
+        // 占位/分隔 View 的背景由 ThemeViewSurfaces.restoreFor 还原；此处恢复 elevation、
+        // visibility 与 stateListAnimator，确保关闭开关后微信阴影/分割线行为也恢复原状。
+        val viewStates = synchronized(originalViewStates) {
+            originalViewStates.entries.mapNotNull { entry ->
+                val view = entry.key
+                val owned = runCatching { view === decor || view.rootView === decor }.getOrDefault(false)
+                if (owned) (view to entry.value) else null
+            }.also { entries -> entries.forEach { originalViewStates.remove(it.first) } }
+        }
+        for ((view, state) in viewStates) {
+            runCatching {
+                view.elevation = state.elevation
+                view.translationZ = state.translationZ
+                view.visibility = state.visibility
+                view.stateListAnimator = state.stateListAnimator
+                view.outlineProvider = state.outlineProvider
+                view.foreground = state.foreground
+            }
+        }
+        val contrast = synchronized(originalContrastEnforced) { originalContrastEnforced.remove(activity) }
+        if (contrast != null && window != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            runCatching { window.isStatusBarContrastEnforced = contrast }
+        }
         // 记住的采样色只在本次停留期间有效：页面可能换了主题/背景，下次进来要重新采。
         synchronized(sampledColors) { sampledColors.remove(activity) }
         val listener = synchronized(layoutListeners) { layoutListeners.remove(decor)?.get() }
@@ -672,12 +907,14 @@ private class ChatImmersionRuntime(
         /** 微信浅色页面底色（#EDEDED）与深色页面底色（#191919）。 */
         const val LIGHT_PAGE = 0xFFEDEDED.toInt()
         const val DARK_PAGE = 0xFF191919.toInt()
+    /** 深色顶栏兜底色：比内容更暗，避免状态栏出现亮灰断层。 */
+    const val DARK_BAR = 0xFF111111.toInt()
     }
 }
 
 class ChatImmersionSettingsProvider : h.Hchat.ui.SimpleFeatureSettingsProvider(
     ChatImmersionFeature.ID,
     "聊天沉浸式",
-    "状态栏与标题栏按页面底色沉浸（渐变过渡），标题文字不再悬空压在内容上",
+    "状态栏和标题栏使用同一底色",
     h.Hchat.ui.FeatureSettingsProvider.CATEGORY_PRACTICAL
 )

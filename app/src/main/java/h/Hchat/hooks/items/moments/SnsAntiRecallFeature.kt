@@ -28,9 +28,9 @@ class SnsAntiRecallFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈防撤回"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(SnsAntiRecallSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        SnsAntiRecallSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = SnsAntiRecallHooker(context).also { it.install() }

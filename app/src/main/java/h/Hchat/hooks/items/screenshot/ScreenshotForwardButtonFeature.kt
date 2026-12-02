@@ -53,16 +53,14 @@ class ScreenshotForwardButtonFeature : BaseFeature() {
     override fun featureId() = ID
     override fun name() = "隐藏截图转发按钮"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(
-            object : SimpleFeatureSettingsProvider(
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        object : SimpleFeatureSettingsProvider(
                 ID,
                 name(),
                 "截图后不再弹出右下角的「转发截图」浮层按钮",
                 FeatureSettingsProvider.CATEGORY_ENHANCE
             ) {}
-        )
-    }
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         DexInstallScheduler.schedule(ID, name()) { installHook(context) }

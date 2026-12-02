@@ -16,6 +16,7 @@ import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.hooks.items.custombottombar.CustomBottomBarFeature
 import h.Hchat.preferences.HotConfig
 import h.Hchat.utils.KavaReflector
+import java.lang.ref.WeakReference
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Collections
@@ -50,9 +51,12 @@ class BottomBarAutoHideFeature : BaseFeature() {
 
     override fun name(): String = "悬浮底栏滑动隐藏"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(BottomBarAutoHideSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(BottomBarAutoHideSettingsProvider())
+
+    override fun isEnabled(context: FeatureContext): Boolean = context.configStore().getBoolean(
+        ID, BottomBarAutoHideSettings.KEY_ENABLED, BottomBarAutoHideSettings.DEFAULT_ENABLED
+    )
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         // 安装结果一律走 boot 缓冲：功能在启动期安装，而日志采集通常是之后才打开。
@@ -84,8 +88,8 @@ private class BottomBarAutoHideRuntime(
     /** 已收起的底栏：只在模块自己改过 translationY 时才记录，便于原样还原。 */
     private val hidden = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
 
-    /** Activity → 悬浮底栏容器；手势开始时解析一次，MOVE 阶段不再扫视图树。 */
-    private val bars = Collections.synchronizedMap(WeakHashMap<Activity, View>())
+    /** 底栏 View 的 Context 会持有 Activity，因此缓存的值也必须是弱引用。 */
+    private val bars = Collections.synchronizedMap(WeakHashMap<Activity, WeakReference<View>>())
 
     private val cachePrefs = DexMethodCache.prefs(
         context.hostContext(),
@@ -147,11 +151,12 @@ private class BottomBarAutoHideRuntime(
         override fun intercept(chain: XposedInterface.Chain): Any? {
             // 原方法会在某些分支里改写 MotionEvent（setAction(CANCEL)），
             // 所以先把方向和坐标取出来，再放行。
-            val action = (chain.args.getOrNull(0) as? MotionEvent)?.actionMasked
-            val y = (chain.args.getOrNull(0) as? MotionEvent)?.y
-            val owner = chain.thisObject
+            val event = chain.getArg(0) as? MotionEvent ?: return chain.proceed()
+            val action = event.actionMasked
+            val y = if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) event.y else 0f
+            val list = chain.thisObject as? View ?: return chain.proceed()
             val result = chain.proceed()
-            if (action != null && y != null) runtime.handleTouch(owner, action, y)
+            runtime.handleTouch(list, action, y)
             return result
         }
     }
@@ -199,14 +204,13 @@ private class BottomBarAutoHideRuntime(
      * @param action 已经在放行原方法前取好的 `MotionEvent.actionMasked`
      * @param y 放行前的手指纵坐标
      */
-    fun handleTouch(owner: Any?, action: Int, y: Float) {
+    fun handleTouch(list: View, action: Int, y: Float) {
         if (!enabled()) {
             gesture.reset()
             // 关闭开关后必须恢复原状：把还收着的底栏立即放回来。
             restoreAll()
             return
         }
-        val list = owner as? View ?: return
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 // 每次手势开始才解析一次底栏，MOVE 阶段零视图树扫描。
@@ -230,7 +234,7 @@ private class BottomBarAutoHideRuntime(
 
     private fun applyHide(list: View, hide: Boolean) {
         val activity = findActivity(list.context) ?: return
-        val bar = bars[activity] ?: return
+        val bar = bars[activity]?.get() ?: return
         if (hide) hideBar(bar) else showBar(bar)
     }
 
@@ -247,18 +251,17 @@ private class BottomBarAutoHideRuntime(
     }
 
     /** 只在手势开始时调用；缓存命中就不再扫视图树。 */
-    private fun resolveBar(list: View): View? {
-        val activity = findActivity(list.context) ?: return null
-        val cached = bars[activity]
-        if (cached != null && cached.isAttachedToWindow) return cached
-        val decor = activity.window?.decorView as? ViewGroup ?: return null
+    private fun resolveBar(list: View) {
+        val activity = findActivity(list.context) ?: return
+        val cached = bars[activity]?.get()
+        if (cached != null && cached.isAttachedToWindow) return
+        val decor = activity.window?.decorView as? ViewGroup ?: return
         val found = decor.findViewWithTag<View>(CustomBottomBarFeature.FLOATING_BOTTOM_BAR_TAG)
         if (found == null) {
             bars.remove(activity)
-        } else {
-            bars[activity] = found
+        } else if (found !== cached) {
+            bars[activity] = WeakReference(found)
         }
-        return found
     }
 
     private fun hideBar(bar: View) {
@@ -287,8 +290,10 @@ private class BottomBarAutoHideRuntime(
 
     /** 关闭开关 / 功能销毁时原样还原，不留偏移。 */
     private fun restoreAll() {
-        val snapshot = synchronized(hidden) { hidden.keys.toList() }
-        if (snapshot.isEmpty()) return
+        val snapshot = synchronized(hidden) {
+            if (hidden.isEmpty()) return
+            hidden.keys.toList()
+        }
         for (bar in snapshot) {
             runCatching {
                 bar.animate().cancel()

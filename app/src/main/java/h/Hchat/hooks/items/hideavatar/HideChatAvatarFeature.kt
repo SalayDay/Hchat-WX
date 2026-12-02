@@ -27,9 +27,9 @@ class HideChatAvatarFeature : BaseFeature() {
 
     override fun name(): String = "隐藏头像"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(HideChatAvatarSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        HideChatAvatarSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = HideChatAvatarRuntime(context)

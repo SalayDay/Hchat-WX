@@ -13,9 +13,9 @@ class AutoMessageForwardFeature : BaseFeature() {
 
     override fun name(): String = "消息自动转发"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(AutoMessageForwardSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        AutoMessageForwardSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         subscribe(Events.DexReady::class.java) {

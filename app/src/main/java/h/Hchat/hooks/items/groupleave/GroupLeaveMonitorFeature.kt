@@ -11,9 +11,9 @@ class GroupLeaveMonitorFeature : BaseFeature() {
 
     override fun name(): String = "进退群监控"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(GroupLeaveMonitorSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        GroupLeaveMonitorSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         GroupLeaveMonitorHighlighter.install(context, ::logError)

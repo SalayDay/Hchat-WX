@@ -16,4 +16,8 @@ object ModuleRuntime {
 
     @JvmStatic
     fun api(): XposedInterface = checkNotNull(framework) { "LibXposed 模块尚未加载" }
+
+    /** 仅在已加载模块入口的进程中检查框架是否绑定。 */
+    @JvmStatic
+    fun isBound(): Boolean = framework != null
 }

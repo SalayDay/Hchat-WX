@@ -7,10 +7,14 @@ import android.os.SystemClock;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import h.Hchat.BuildConfig;
@@ -55,19 +59,24 @@ public final class HLog {
     private static volatile boolean captureEnabled = false;
     /** 用户在设置页主动拨过开关后，后台初始化不得再用旧配置覆盖。 */
     private static volatile boolean captureSetExplicitly = false;
-    private static final Object STORE_LOCK = new Object();
     private static volatile LogCaptureStore store;
-    private static volatile long storeGeneration = -1;
+    private static long storeGeneration = -1;
     private static long storeRevision = -1;
     private static volatile String captureError = "";
     private static final ArrayDeque<CaptureEntry> PENDING = new ArrayDeque<>();
+    private static long pendingSequence;
     private static Boolean requestedEnabled;
     private static boolean requestedClear;
     private static long requestRevision;
     private static boolean initScheduled;
-    private static boolean pollScheduled;
-    private static final java.util.concurrent.ScheduledExecutorService CAPTURE_WORKER =
-            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+    private static ScheduledFuture<?> syncTask;
+    private static boolean syncImmediate;
+    private static long syncTaskId;
+    private static int disabledRetries;
+    private static final long POLL_ACTIVE_MS = 1_200L;
+    private static final int MAX_DISABLED_RETRIES = 3;
+    private static final ScheduledThreadPoolExecutor CAPTURE_WORKER =
+            new ScheduledThreadPoolExecutor(1, task -> {
                 Thread worker = new Thread(() -> {
                     android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
                     task.run();
@@ -75,6 +84,9 @@ public final class HLog {
                 worker.setDaemon(true);
                 return worker;
             });
+    static {
+        CAPTURE_WORKER.setRemoveOnCancelPolicy(true);
+    }
     private static final String SOURCE = " PID=" + android.os.Process.myPid()
             + " CL=" + Integer.toHexString(System.identityHashCode(HLog.class.getClassLoader()));
 
@@ -91,8 +103,7 @@ public final class HLog {
     private static final ArrayDeque<String> BOOT = new ArrayDeque<>(MAX_BOOT_ENTRIES);
 
     private static final Object CAPTURE_LOCK = new Object();
-    private static final ArrayDeque<CaptureEntry> CAPTURE =
-            new ArrayDeque<>(MAX_CAPTURE_ENTRIES + 1);
+    private static final ArrayDeque<String> CAPTURE = new ArrayDeque<>();
     /** 每写入/清空一次就 +1，方便设置页用极低成本判断"有没有新日志"。 */
     private static final AtomicLong CAPTURE_REVISION = new AtomicLong();
     /**
@@ -135,17 +146,11 @@ public final class HLog {
     /** 初始化和同步共用一个后台工作线程，调用方不执行磁盘 IO。 */
     public static void initCapture(Context context) {
         if (context == null) return;
-        final Context app = context.getApplicationContext() == null ? context : context.getApplicationContext();
+        Context application = context.getApplicationContext();
+        final Context app = application == null ? context : application;
         synchronized (CAPTURE_LOCK) {
             if (initScheduled) return;
             initScheduled = true;
-            if (!pollScheduled) {
-                pollScheduled = true;
-                // 自调度而不是 fixedDelay：空闲（采集关闭、没有待写内容）时把周期从
-                // 1.2 秒拉到 15 秒，避免在用户从没开过日志的情况下每 1.2 秒唤醒一次
-                // 去 open/read store 文件。
-                CAPTURE_WORKER.execute(HLog::pollLoop);
-            }
         }
         boot(captureIdentity());
         CAPTURE_WORKER.execute(() -> {
@@ -158,7 +163,9 @@ public final class HLog {
                     flushBootLocked();
                 }
                 store = new LogCaptureStore(HchatStorage.storageDir(app));
-                syncStore();
+                synchronized (CAPTURE_LOCK) {
+                    scheduleSyncLocked(true);
+                }
             } catch (Throwable failure) {
                 captureError = failure.getClass().getSimpleName() + ": " + failure.getMessage();
                 synchronized (CAPTURE_LOCK) { initScheduled = false; }
@@ -172,8 +179,8 @@ public final class HLog {
             requestedEnabled = enabled;
             requestRevision++;
             setCaptureState(enabled, true);
+            scheduleSyncLocked(true);
         }
-        CAPTURE_WORKER.execute(HLog::syncStore);
     }
 
     public static String captureError() { return captureError; }
@@ -181,98 +188,105 @@ public final class HLog {
     /** 仅供 IO 调用方等待此前的初始化、开关和尾部提交完成。 */
     public static void flushCapture() {
         try {
-            CAPTURE_WORKER.submit(HLog::syncStore).get();
+            ScheduledFuture<?> task;
+            synchronized (CAPTURE_LOCK) {
+                task = scheduleSyncLocked(true);
+            }
+            task.get();
         } catch (Exception failure) {
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
             captureError = failure.getClass().getSimpleName() + ": " + failure.getMessage();
         }
     }
 
+    // 所有磁盘同步都在同一个工作线程执行。
     private static void syncStore() {
-        synchronized (STORE_LOCK) {
-            if (store == null) return;
-            List<CaptureEntry> pending;
-            Boolean enabled;
-            boolean clear;
-            long request;
-            synchronized (CAPTURE_LOCK) {
-                pending = new ArrayList<>(PENDING);
-                enabled = requestedEnabled;
-                clear = requestedClear;
-                request = requestRevision;
+        List<String> lines;
+        Boolean enabled;
+        boolean clear;
+        long request;
+        long pendingThrough;
+        synchronized (CAPTURE_LOCK) {
+            lines = PENDING.isEmpty() ? Collections.emptyList() : new ArrayList<>(PENDING.size());
+            for (CaptureEntry entry : PENDING) lines.add(entry.line);
+            pendingThrough = pendingSequence;
+            enabled = requestedEnabled;
+            clear = requestedClear;
+            request = requestRevision;
+        }
+        try {
+            if (storeGeneration < 0 && !clear && !lines.isEmpty()) {
+                // 首次提交前需要取得共享代次，避免把过期尾部写入新一代日志。
+                storeGeneration = store.update(null, false, Collections.emptyList(), -1,
+                        captureEnabled).generation;
             }
-            try {
-                if (storeGeneration < 0 && !clear) {
-                    LogCaptureStore.Snapshot initial = store.update(null, false,
-                            java.util.Collections.emptyList(), -1, captureEnabled);
-                    storeGeneration = initial.generation;
+            if (storeRevision >= 0 && enabled == null && !clear && lines.isEmpty()
+                    && !store.hasChanged(storeRevision)) {
+                captureError = "";
+                return;
+            }
+            LogCaptureStore.Snapshot snapshot = store.update(enabled, clear, lines,
+                    storeGeneration, captureEnabled);
+            synchronized (CAPTURE_LOCK) {
+                while (!PENDING.isEmpty() && PENDING.getFirst().sequence <= pendingThrough) {
+                    PENDING.removeFirst();
                 }
-                if (enabled == null && !clear && pending.isEmpty() && !store.hasChanged(storeRevision)) {
-                    captureError = "";
-                    return;
-                }
-                List<String> lines = new ArrayList<>(pending.size());
-                for (CaptureEntry entry : pending) lines.add(entry.line);
-                LogCaptureStore.Snapshot snapshot = store.update(enabled, clear, lines,
-                        storeGeneration, captureEnabled);
-                synchronized (CAPTURE_LOCK) {
-                    PENDING.removeAll(pending);
-                    storeGeneration = snapshot.generation;
-                    // IO 期间的新开关/清空请求仍留在队列，不能被旧快照覆盖。
-                    if (request == requestRevision) {
-                        requestedEnabled = null;
-                        requestedClear = false;
-                        // 用户在本进程明确拨过开关时以本地为准：store 里的 active 只用于
-                        // 跨进程共享，不能被别的进程/旧文件覆盖掉刚打开的采集。
-                        if (!captureSetExplicitly) captureEnabled = snapshot.enabled;
-                        flushBootLocked();
-                        if (snapshot.revision != storeRevision || !pending.isEmpty() || clear) {
-                            CAPTURE.clear();
-                            for (String line : snapshot.lines) CAPTURE.addLast(new CaptureEntry(line));
-                            CAPTURE.addAll(PENDING);
-                            while (CAPTURE.size() > MAX_CAPTURE_ENTRIES) CAPTURE.pollFirst();
-                            CAPTURE_REVISION.incrementAndGet();
-                            storeRevision = snapshot.revision;
+                storeGeneration = snapshot.generation;
+                // IO 期间的新开关/清空请求仍留在队列，不能被旧快照覆盖。
+                if (request == requestRevision) {
+                    requestedEnabled = null;
+                    requestedClear = false;
+                    if (!captureSetExplicitly) captureEnabled = snapshot.enabled;
+                    flushBootLocked();
+                    if (snapshot.revision != storeRevision || !lines.isEmpty() || clear) {
+                        CAPTURE.clear();
+                        CAPTURE.addAll(snapshot.lines);
+                        for (CaptureEntry entry : PENDING) {
+                            if (CAPTURE.size() >= MAX_CAPTURE_ENTRIES) CAPTURE.removeFirst();
+                            CAPTURE.addLast(entry.line);
                         }
+                        CAPTURE_REVISION.incrementAndGet();
+                        storeRevision = snapshot.revision;
                     }
                 }
-                captureError = "";
-            } catch (Throwable failure) {
-                // 保留请求与 pending，下一轮在同一线程重试。
-                captureError = failure.getClass().getSimpleName() + ": " + failure.getMessage();
             }
+            captureError = "";
+        } catch (Throwable failure) {
+            captureError = failure.getClass().getSimpleName() + ": " + failure.getMessage();
         }
     }
 
-    /** 采集开着、或有待写内容时的轮询周期。 */
-    private static final long POLL_ACTIVE_MS = 1_200L;
-
-    /** 采集关闭且无待写内容时的轮询周期：只保留"别的进程改了文件"的感知。 */
-    private static final long POLL_IDLE_MS = 15_000L;
-
-    /**
-     * 自调度的磁盘同步循环。
-     *
-     * <p>原来用 {@code scheduleWithFixedDelay(syncStore, 1200, 1200)}：用户从没打开过
-     * 「记录运行日志」时，微信进程里也会每 1.2 秒醒一次、把 store 文件 open 一遍再读
-     * 一个 long（一天约 7 万次），只为确认"没有变化"。这条线程是后台优先级，但唤醒、
-     * 取锁、一次文件读的开销都白花。
-     *
-     * <p>现在按空闲状态自适应：有内容要写就 1.2 秒，什么都没有就 15 秒。开关切换、
-     * 清空、退出时仍各自 {@code execute(syncStore)} 立即同步，所以用户可见的行为不变。
-     */
-    private static void pollLoop() {
-        try {
-            syncStore();
-        } catch (Throwable ignored) {
+    /** 合并同步请求，立即操作优先于已经排队的定时同步。调用方持有 CAPTURE_LOCK。 */
+    private static ScheduledFuture<?> scheduleSyncLocked(boolean immediate) {
+        if (immediate) disabledRetries = 0;
+        if (syncTask != null) {
+            if (syncImmediate || !immediate) return syncTask;
+            syncTask.cancel(false);
         }
+        long id = ++syncTaskId;
+        syncImmediate = immediate;
+        syncTask = CAPTURE_WORKER.schedule(() -> runScheduledSync(id),
+                immediate ? 0 : POLL_ACTIVE_MS, TimeUnit.MILLISECONDS);
+        return syncTask;
+    }
+
+    private static void runScheduledSync(long id) {
+        synchronized (CAPTURE_LOCK) {
+            if (id != syncTaskId) return;
+            syncTask = null;
+        }
+        if (store == null) return;
+        syncStore();
         maybeHeartbeat();
-        long delay = isPollIdle() ? POLL_IDLE_MS : POLL_ACTIVE_MS;
-        try {
-            CAPTURE_WORKER.schedule(HLog::pollLoop, delay,
-                    java.util.concurrent.TimeUnit.MILLISECONDS);
-        } catch (Throwable ignored) {
-            // 线程池已关闭（进程收尾）：停止轮询即可，显式写入仍走 execute(syncStore)。
+        synchronized (CAPTURE_LOCK) {
+            if (captureEnabled) {
+                scheduleSyncLocked(false);
+            } else if (syncTask == null && !captureError.isEmpty()
+                    && disabledRetries < MAX_DISABLED_RETRIES) {
+                // 关闭时只为失败的读取或提交做有限重试，稳定空闲时不唤醒。
+                disabledRetries++;
+                scheduleSyncLocked(false);
+            }
         }
     }
 
@@ -316,20 +330,9 @@ public final class HLog {
                 + " 缓冲=" + size + " 条", null);
     }
 
-    /**
-     * 是否处于空闲：采集关闭、没有待写请求、缓冲没有新行。
-     *
-     * <p>此时 store 里不可能有新内容，唯一的理由是感知其他进程的写入，不需要 1.2 秒的粒度。
-     */
-    private static boolean isPollIdle() {
-        synchronized (CAPTURE_LOCK) {
-            return !captureEnabled && requestedEnabled == null && !requestedClear && PENDING.isEmpty();
-        }
-    }
-
     /** 高频功能命中只在采集开启时输出，复用日志去重窗口。 */
     public static void event(String message) {
-        if (captureEnabled && !isDuplicate("event:" + message)) log(message, null);
+        if (captureEnabled) log(message, null);
     }
 
     /**
@@ -354,17 +357,10 @@ public final class HLog {
         bridgeLog(android.util.Log.INFO, TAG + " " + text, null);
     }
 
-    /**
-     * 采集打开时把暂存的启动日志补写进缓冲。
-     * 调用方通常已持有 {@link #CAPTURE_LOCK}，synchronized 可重入，这里重复加锁是安全的。
-     */
+    /** 采集打开时补写暂存的启动日志。调用方持有 CAPTURE_LOCK。 */
     private static void flushBootLocked() {
-        synchronized (CAPTURE_LOCK) {
-            if (!captureEnabled || BOOT.isEmpty()) return;
-            List<String> buffered = new ArrayList<>(BOOT);
-            BOOT.clear();
-            for (String line : buffered) appendCapture("（启动期）" + line);
-        }
+        if (!captureEnabled) return;
+        while (!BOOT.isEmpty()) appendCapture("（启动期）" + BOOT.removeFirst());
     }
 
     private static void setCaptureState(boolean enabled, boolean explicit) {
@@ -422,9 +418,7 @@ public final class HLog {
     public static List<String> captureSnapshot() {
         synchronized (CAPTURE_LOCK) {
             List<String> lines = new ArrayList<>(CAPTURE.size());
-            for (CaptureEntry entry : CAPTURE) {
-                lines.add(entry.line);
-            }
+            for (String line : CAPTURE) lines.add(line);
             return lines;
         }
     }
@@ -458,8 +452,8 @@ public final class HLog {
             CAPTURE.clear();
             PENDING.clear();
             CAPTURE_REVISION.incrementAndGet();
+            scheduleSyncLocked(true);
         }
-        CAPTURE_WORKER.execute(HLog::syncStore);
     }
 
     public static void e(String message) {
@@ -539,10 +533,10 @@ public final class HLog {
         }
         synchronized (CAPTURE_LOCK) {
             if (!force && !captureEnabled) return;
-            if (CAPTURE.size() >= MAX_CAPTURE_ENTRIES) CAPTURE.pollFirst();
-            CAPTURE.addLast(new CaptureEntry(line));
-            if (PENDING.size() >= MAX_CAPTURE_ENTRIES) PENDING.pollFirst();
-            PENDING.addLast(CAPTURE.peekLast());
+            if (CAPTURE.size() >= MAX_CAPTURE_ENTRIES) CAPTURE.removeFirst();
+            CAPTURE.addLast(line);
+            if (PENDING.size() >= MAX_CAPTURE_ENTRIES) PENDING.removeFirst();
+            PENDING.addLast(new CaptureEntry(++pendingSequence, line));
             CAPTURE_REVISION.incrementAndGet();
         }
     }
@@ -577,9 +571,11 @@ public final class HLog {
     }
 
     private static final class CaptureEntry {
+        final long sequence;
         final String line;
 
-        CaptureEntry(String line) {
+        CaptureEntry(long sequence, String line) {
+            this.sequence = sequence;
             this.line = line;
         }
     }

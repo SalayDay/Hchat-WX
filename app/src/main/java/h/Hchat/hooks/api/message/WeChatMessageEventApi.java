@@ -38,13 +38,10 @@ public final class WeChatMessageEventApi {
     private volatile boolean hooked;
     private volatile boolean patHooked;
     private final ConcurrentHashMap<String, Long> recentPatEvents = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Long> recentDiagnosticLogs = new ConcurrentHashMap<>();
 
-    private static final AtomicBoolean EVENT_BACKLOG_LOGGED = new AtomicBoolean(false);
     private static final java.util.concurrent.atomic.AtomicLong EVENT_DROPPED =
             new java.util.concurrent.atomic.AtomicLong();
     private static final int EVENT_QUEUE_CAPACITY = 512;
-    private static final int EVENT_QUEUE_WARN = 64;
     private static final LinkedBlockingQueue<Runnable> EVENT_QUEUE =
             new LinkedBlockingQueue<>(EVENT_QUEUE_CAPACITY);
     private static final ThreadPoolExecutor EVENT_EXECUTOR = new ThreadPoolExecutor(
@@ -140,141 +137,24 @@ public final class WeChatMessageEventApi {
         if (eventBus != null) eventBus.unsubscribe(subscription);
     }
 
-    private void dispatchAddMsg(Object addMsg, AddMsgTiming timing) {
-        try {
-            long stageStarted = diagnosticNow();
-            String selfWxId;
+    private void dispatchAddMsg(Object addMsg) {
+        final WeChatMessageParseApi.AddMsgSnapshot snapshot = parseApi.snapshot(addMsg);
+        if (snapshot == null) return;
+        final String account = accountApi != null ? accountApi.cachedSelfWxId() : "";
+        EVENT_EXECUTOR.execute(() -> {
             try {
-                selfWxId = accountApi != null ? accountApi.selfWxId() : "";
-            } finally {
-                timing.accountMs += diagnosticElapsed(stageStarted);
+                String self = account;
+                if (self.isEmpty() && accountApi != null) self = accountApi.selfWxId();
+                WeChatParsedMessage msg = parseApi.parseSnapshot(snapshot, self);
+                if (msg == null) return;
+                eventBus.post(new Events.MessageReceived(msg.xml, msg.sender, msg.talker, msg.content,
+                        String.valueOf(msg.type), msg.createTimeSeconds, msg.msgSvrId, msg.msgSource, msg.selfWxId));
+                if (msg.redPacketMessage) eventBus.post(new Events.RedPacketDetected("WeChatMessageEventApi",
+                        msg.xml, msg.sender, msg.talker, msg.nativeUrl, msg.exclusiveRecvUser));
+            } catch (Throwable error) {
+                log("派发消息事件失败: " + error.getMessage());
             }
-
-            stageStarted = diagnosticNow();
-            WeChatParsedMessage parsed;
-            try {
-                parsed = parseApi.parseAddMsg(addMsg, selfWxId);
-            } finally {
-                timing.parseMs += diagnosticElapsed(stageStarted);
-            }
-            if (parsed == null) return;
-            timing.type = parsed.type;
-            timing.contentLength = parsed.content != null ? parsed.content.length() : 0;
-
-            // 解析必须在 Hook 线程完成（原生对象随后会被回收），但订阅者不在消息线程执行：
-            // 任何 handler 的数据库/IO 阻塞都会直接拖慢微信收消息，表现为“消息延迟、偶尔断流”。
-            stageStarted = diagnosticNow();
-            try {
-                final Events.MessageReceived messageEvent = new Events.MessageReceived(
-                        parsed.xml, parsed.sender, parsed.talker, parsed.content,
-                        String.valueOf(parsed.type), parsed.createTimeSeconds, parsed.msgSvrId,
-                        parsed.msgSource, parsed.selfWxId);
-                final Events.RedPacketDetected redPacketEvent = parsed.redPacketMessage
-                        ? new Events.RedPacketDetected(
-                                "WeChatMessageEventApi",
-                                parsed.xml,
-                                parsed.sender,
-                                parsed.talker,
-                                parsed.nativeUrl,
-                                parsed.exclusiveRecvUser)
-                        : null;
-                submitEventDispatch(messageEvent, redPacketEvent);
-            } finally {
-                timing.messagePostMs += diagnosticElapsed(stageStarted);
-            }
-        } catch (Throwable e) {
-            log("派发消息事件失败: " + e.getMessage());
-        }
-    }
-
-    /**
-     * 把订阅者回调移到单线程队列：消息线程只做入队，保持原有先后顺序，
-     * 但不再被任何一个订阅者的数据库/IO 阻塞。队列满时丢弃并告警，避免无限堆积。
-     */
-    private void submitEventDispatch(Events.MessageReceived messageEvent, Events.RedPacketDetected redPacketEvent) {
-        final EventBus bus = eventBus;
-        if (bus == null) return;
-        try {
-            if (EVENT_QUEUE.size() >= EVENT_QUEUE_WARN) {
-                if (EVENT_BACKLOG_LOGGED.compareAndSet(false, true)) {
-                    log("消息事件队列积压: " + EVENT_QUEUE.size() + "，检查订阅者是否阻塞");
-                }
-            }
-            EVENT_EXECUTOR.execute(() -> {
-                try {
-                    bus.post(messageEvent);
-                    if (redPacketEvent != null) bus.post(redPacketEvent);
-                } catch (Throwable ignored) {
-                    // 单个事件失败不能影响后续消息。
-                }
-            });
-        } catch (Throwable e) {
-            log("消息事件入队失败，改为同步派发: " + e.getMessage());
-            try {
-                bus.post(messageEvent);
-                if (redPacketEvent != null) bus.post(redPacketEvent);
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-    private void reportAddMsgTiming(AddMsgTiming timing) {
-        if (timing == null || timing.totalMs < 20L) return;
-        try {
-            if (!h.Hchat.utils.HLog.isCaptureEnabled() || !claimDiagnosticLog("message.addmsg")) return;
-            StringBuilder detail = new StringBuilder(128)
-                    .append("account=").append(timing.accountMs).append("ms")
-                    .append(" parse=").append(timing.parseMs).append("ms")
-                    .append(" message_post=").append(timing.messagePostMs).append("ms")
-                    .append(" red_packet_post=").append(timing.redPacketPostMs).append("ms")
-                    .append(" total=").append(timing.totalMs).append("ms")
-                    .append(" thread=").append(Thread.currentThread().getName());
-            if (timing.type >= 0) detail.append(" type=").append(timing.type);
-            if (timing.contentLength >= 0) detail.append(" content_length=").append(timing.contentLength);
-            h.Hchat.utils.SlowPathLog.report(
-                    "message.addmsg", timing.totalMs, 20L, "AddMsg 事件派发", detail.toString());
-        } catch (Throwable ignored) {
-            // Diagnostics must never change message delivery.
-        }
-    }
-
-    private boolean claimDiagnosticLog(String key) {
-        try {
-            long now = android.os.SystemClock.elapsedRealtime();
-            Long previous = recentDiagnosticLogs.putIfAbsent(key, now);
-            if (previous == null) return true;
-            if (now - previous < 10_000L) return false;
-            return recentDiagnosticLogs.replace(key, previous, now);
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private static long diagnosticNow() {
-        try {
-            return h.Hchat.utils.SlowPathLog.now();
-        } catch (Throwable ignored) {
-            return -1L;
-        }
-    }
-
-    private static long diagnosticElapsed(long startNanos) {
-        if (startNanos < 0L) return 0L;
-        try {
-            return h.Hchat.utils.SlowPathLog.elapsedSince(startNanos);
-        } catch (Throwable ignored) {
-            return 0L;
-        }
-    }
-
-    private static final class AddMsgTiming {
-        private long accountMs;
-        private long parseMs;
-        private long messagePostMs;
-        private long redPacketPostMs;
-        private long totalMs;
-        private int type = -1;
-        private int contentLength = -1;
+        });
     }
 
     private void installPatMsgHook() {
@@ -369,22 +249,11 @@ public final class WeChatMessageEventApi {
         }
         @Override
         public Object intercept(XposedInterface.Chain chain) throws Throwable {
-            List<Object> args = chain.getArgs();
-            // 保持现有顺序：先执行宿主，再在当前线程同步派发模块事件。
-            // 后置同步回调仍会占用当前线程，不能仅凭位置在 proceed 后就断言不影响上屏；
-            // 各段耗时只测量模块派发，不包含宿主方法耗时。
             Object result = chain.proceed();
-            long started = diagnosticNow();
-            AddMsgTiming timing = new AddMsgTiming();
             try {
-                for (int index : indexes) {
-                    if (index >= 0 && index < args.size() && args.get(index) != null) {
-                        owner.dispatchAddMsg(args.get(index), timing);
-                    }
-                }
-            } finally {
-                timing.totalMs = diagnosticElapsed(started);
-                owner.reportAddMsgTiming(timing);
+                for (int i = 0; i < indexes.size(); i++) owner.dispatchAddMsg(chain.getArg(indexes.get(i)));
+            } catch (Throwable ignored) {
+                // A failed module snapshot must not change the result of a completed host operation.
             }
             return result;
         }

@@ -25,9 +25,9 @@ class ScheduledTaskFeature : BaseFeature() {
 
     override fun name(): String = "定时任务"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(ScheduledTaskSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        ScheduledTaskSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = ScheduledTaskRuntime(context, ::logFeatureError).also {

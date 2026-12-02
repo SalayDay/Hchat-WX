@@ -27,9 +27,9 @@ class MenuStyleFeature : BaseFeature() {
     override fun featureId(): String = ID
     override fun name(): String = "长按菜单磨砂卡片"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MenuStyleSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MenuStyleSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = MenuStyleRuntime(context) { message, throwable ->

@@ -36,9 +36,9 @@ class EmojiSaveFeature : BaseFeature() {
 
     override fun name(): String = "保存表情"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(EmojiSaveSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        EmojiSaveSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = EmojiSaveRuntime(context, ::logFeatureError)

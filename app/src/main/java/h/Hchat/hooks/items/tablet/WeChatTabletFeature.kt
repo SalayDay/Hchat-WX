@@ -22,9 +22,10 @@ class WeChatTabletFeature : BaseFeature() {
 
     override fun name(): String = "平板模式"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(WeChatTabletSettingsProvider())
-    }
+    override fun isEnabled(context: FeatureContext): Boolean = isEnabled(context.hostContext())
+
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(WeChatTabletSettingsProvider())
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         if (!isEnabled(context.hostContext())) return

@@ -52,9 +52,9 @@ class CustomFriendAvatarFeature : BaseFeature() {
 
     override fun name(): String = "自定义头像"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(CustomFriendAvatarSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        CustomFriendAvatarSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = CustomFriendAvatarRuntime(context, ::logFeatureError).also {

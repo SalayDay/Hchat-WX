@@ -35,9 +35,9 @@ class MomentsAutoForwardFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈自动转发"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsAutoForwardSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsAutoForwardSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = MomentsAutoForwardRuntime(context, ::logError).also { it.start() }

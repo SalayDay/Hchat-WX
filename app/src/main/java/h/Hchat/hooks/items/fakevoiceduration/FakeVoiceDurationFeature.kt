@@ -21,9 +21,9 @@ class FakeVoiceDurationFeature : BaseFeature() {
 
     override fun name(): String = "伪造语音时长"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(FakeVoiceDurationSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        FakeVoiceDurationSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = FakeVoiceDurationRuntime(context, ::logFeatureError)

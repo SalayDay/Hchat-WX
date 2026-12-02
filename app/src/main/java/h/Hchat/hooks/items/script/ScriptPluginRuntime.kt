@@ -19,6 +19,9 @@ import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.runtime.WeChatVersionApi
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.items.protobuf.ProtobufPacketRuntime
+import h.Hchat.hooks.items.script.legacy.LegacyHookFacade
+import h.Hchat.hooks.items.script.legacy.LegacyHostProcessState
+import h.Hchat.hooks.items.script.storage.ScriptPluginStorage
 import h.Hchat.hooks.items.shortvideo.FinderMediaDownloadSupport
 import h.Hchat.preferences.HchatStorage
 import h.Hchat.utils.KavaReflector
@@ -37,7 +40,6 @@ import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.Properties
 import java.util.WeakHashMap
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -81,14 +83,10 @@ object ScriptPluginRuntime {
     private const val SNS_PREPARE_QUEUE_CAPACITY = 32
     private const val PROCESS_MAIN = "main"
     private const val PROCESS_APPBRAND = "appbrand"
-    private val AGENT_TRANSACTION_DIRECTORY = Regex(
-        "^\\..+\\.agent-(?:new|old|copy)-[A-Za-z0-9]+$"
-    )
     private val nativeLoadLock = Any()
     private val loadedNativeLibraries = ArrayList<LoadedNativeLibrary>()
     private val nativeLoadSequence = AtomicLong(0L)
     private val initialLoadStarted = AtomicBoolean(false)
-    private val invalidProcessWarnings = ConcurrentHashMap.newKeySet<String>()
     private val SCRIPT_FUNCTION_NAME = Regex("[A-Za-z_][A-Za-z0-9_]*")
     @Volatile
     private var bridge: ScriptPluginBridge? = null
@@ -105,6 +103,7 @@ object ScriptPluginRuntime {
     private val pluginCatalogListeners = CopyOnWriteArrayList<() -> Unit>()
     private val reloadTasks = ConcurrentHashMap<String, Runnable>()
     private val interpreterLocks = WeakHashMap<Interpreter, ReentrantLock>()
+    private val interpreterOwners = WeakHashMap<Interpreter, String>()
     private val sendButtonDiagnosticLogAt = ConcurrentHashMap<String, Long>()
     private val hookMissingFunctions = ConcurrentHashMap.newKeySet<String>()
     private val hookBusyCount = AtomicLong(0L)
@@ -256,6 +255,10 @@ object ScriptPluginRuntime {
     }
 
     fun install(context: FeatureContext) {
+        if (!LegacyHostProcessState.isWeChatHostProcess()) {
+            h.Hchat.utils.HLog.e("$TAG 未检测到已注入微信宿主环境，跳过脚本 Runtime 初始化")
+            return
+        }
         val hostAppContext = context.hostContext().applicationContext ?: context.hostContext()
         appContext = hostAppContext
         RustScriptLibrary.prepare(hostAppContext)
@@ -275,6 +278,7 @@ object ScriptPluginRuntime {
 
     @JvmStatic
     fun installAppBrandProcess(context: Context, classLoader: ClassLoader, processName: String?) {
+        if (!LegacyHostProcessState.isWeChatHostProcess()) return
         val hostAppContext = context.applicationContext ?: context
         if (!isPluginRuntimeEnabled(hostAppContext)) return
         // 没有“已启用且声明 appbrand”的插件时，小程序进程不分配脚本桥、不启动加载线程。
@@ -377,6 +381,9 @@ object ScriptPluginRuntime {
 
     @Synchronized
     fun setGlobalEnabled(context: Context, enabled: Boolean): Result<Unit> {
+        if (!LegacyHostProcessState.isWeChatHostProcess()) {
+            return Result.failure(IllegalStateException("脚本运行只允许在已注入的微信宿主进程执行"))
+        }
         val appContext = context.applicationContext ?: context
         this.appContext = appContext
         ensureDirs(appContext)
@@ -401,6 +408,9 @@ object ScriptPluginRuntime {
     }
 
     fun setPluginEnabled(context: Context, pluginId: String, enabled: Boolean): Result<Unit> {
+        if (!LegacyHostProcessState.isWeChatHostProcess()) {
+            return Result.failure(IllegalStateException("插件启停只允许在已注入的微信宿主进程执行"))
+        }
         return runCatching {
             ScriptPluginTransactionCoordinator.withPluginLocks(context, listOf(pluginId)) {
                 synchronized(this) {
@@ -455,6 +465,9 @@ object ScriptPluginRuntime {
 
     @Synchronized
     fun reloadPlugin(context: Context, pluginId: String): Result<Unit> {
+        if (!LegacyHostProcessState.isWeChatHostProcess()) {
+            return Result.failure(IllegalStateException("脚本运行只允许在已注入的微信宿主进程执行"))
+        }
         val appContext = context.applicationContext ?: context
         this.appContext = appContext
         val prefs = HchatStorage.preferences(appContext, ScriptPluginSettings.PREFS_NAME)
@@ -464,7 +477,7 @@ object ScriptPluginRuntime {
                 ScriptPluginSettings.DEFAULT_PLUGIN_ENABLE
             )
         ) {
-            return Result.success(Unit)
+            return unloadPlugin(pluginId)
         }
         val plugin = listPlugins(appContext).firstOrNull { it.id == pluginId }
             ?: return Result.failure(IllegalArgumentException("未找到插件: $pluginId"))
@@ -495,6 +508,7 @@ object ScriptPluginRuntime {
 
     @Synchronized
     fun refreshPluginObserver(context: Context, pluginId: String) {
+        if (!LegacyHostProcessState.isWeChatHostProcess()) return
         pluginDirObservers.remove(pluginId)?.stopWatching()
         reloadTasks.remove(pluginId)?.let { mainHandler.removeCallbacks(it) }
         startPluginObservers(context.applicationContext ?: context)
@@ -811,7 +825,9 @@ object ScriptPluginRuntime {
         }
         try {
             if (loadedPlugins[pluginId] !== loaded) return ScriptHookOutcome.Proceed
-            val value = loaded.interpreter.tryInvokeHook(functionName, arrayOf<Any?>(facade))
+            val value = LegacyHookFacade.withPlugin(pluginId) {
+                loaded.interpreter.tryInvokeHook(functionName, arrayOf<Any?>(facade))
+            }
             if (value === Interpreter.HOOK_BUSY_MARK) {
                 noteHookBusy(pluginId)
                 return ScriptHookOutcome.Proceed
@@ -912,7 +928,9 @@ object ScriptPluginRuntime {
                 if (loadedPlugins[loaded.plugin.id] !== loaded) continue
                 loaded.interpreter.set("__hchat_send_text", text)
                 val callbackName = if (longClick) "onLongClickSendBtn" else "onClickSendBtn"
-                val result = loaded.interpreter.eval("$callbackName(__hchat_send_text);")
+                val result = LegacyHookFacade.withPlugin(loaded.plugin.id) {
+                    loaded.interpreter.eval("$callbackName(__hchat_send_text);")
+                }
                 if (result == true) {
                     intercepted = true
                     handledBy += loaded.plugin.name
@@ -1486,22 +1504,9 @@ object ScriptPluginRuntime {
         }
     }
 
-    fun scriptDir(context: Context): File {
-        val appContext = context.applicationContext ?: context
-        val mediaRoot = try {
-            appContext.externalMediaDirs?.firstOrNull { it != null }
-        } catch (_: Throwable) {
-            null
-        }
-        val root = mediaRoot ?: File("/storage/emulated/0/Android/media/${appContext.packageName}")
-        return File(root, "Hchat/脚本插件")
-    }
+    fun scriptDir(context: Context): File = ScriptPluginStorage.scriptDir(context)
 
-    fun ensureDirs(context: Context): File {
-        val dir = scriptDir(context)
-        if (!dir.isDirectory) dir.mkdirs()
-        return dir
-    }
+    fun ensureDirs(context: Context): File = ScriptPluginStorage.ensureDirs(context)
 
     fun subscribePluginCatalog(context: Context, listener: () -> Unit): PluginCatalogSubscription {
         val appContext = context.applicationContext ?: context
@@ -1512,46 +1517,16 @@ object ScriptPluginRuntime {
         return PluginCatalogSubscription(listener)
     }
 
-    fun listPlugins(context: Context): List<ScriptPlugin> {
-        val root = scriptDir(context)
-        if (!root.isDirectory) return emptyList()
-        return root.listFiles()
-            ?.asSequence()
-            ?.filter(::isPluginDirectory)
-            ?.mapNotNull { dir ->
-                val mainFile = File(dir, MAIN_FILE)
-                if (mainFile.isFile) {
-                    val meta = readPluginMeta(dir)
-                    ScriptPlugin(
-                        id = dir.name,
-                        name = meta.getProperty("name")?.takeIf { it.isNotBlank() } ?: dir.name,
-                        dir = dir,
-                        mainFile = mainFile,
-                        author = meta.getProperty("author").orEmpty(),
-                        version = meta.getProperty("version").orEmpty(),
-                        updateTime = meta.getProperty("updateTime").orEmpty(),
-                        displayName = meta.getProperty("name")?.takeIf { it.isNotBlank() },
-                        processScope = parseProcessScope(dir.name, meta.getProperty("process"))
-                    )
-                } else {
-                    null
-                }
-            }
-            ?.sortedBy { it.id.lowercase(Locale.US) }
-            ?.toList()
-            ?: emptyList()
-    }
+    fun listPlugins(context: Context): List<ScriptPlugin> = ScriptPluginStorage.listPlugins(context)
 
-    fun isPluginEnabled(context: Context, pluginId: String): Boolean {
-        val prefs = HchatStorage.preferences(context, ScriptPluginSettings.PREFS_NAME)
-        return prefs.getBoolean(
-            ScriptPluginSettings.pluginEnableKey(pluginId),
-            ScriptPluginSettings.DEFAULT_PLUGIN_ENABLE
-        )
-    }
+    fun isPluginEnabled(context: Context, pluginId: String): Boolean =
+        ScriptPluginStorage.isPluginEnabled(context, pluginId)
 
     @Synchronized
     private fun loadEnabledPlugins(context: Context, currentBridge: ScriptPluginBridge): Result<Unit> {
+        if (!LegacyHostProcessState.isWeChatHostProcess()) {
+            return Result.failure(IllegalStateException("脚本运行只允许在已注入的微信宿主进程执行"))
+        }
         return runCatching {
             ensureDirs(context)
             startPluginObservers(context)
@@ -1629,6 +1604,9 @@ object ScriptPluginRuntime {
         forceReload: Boolean,
         requireScriptApiReady: Boolean = true
     ): Result<Unit> {
+        if (!LegacyHostProcessState.isWeChatHostProcess()) {
+            return Result.failure(IllegalStateException("未注入微信宿主进程，拒绝初始化插件解释器或安装 Hook"))
+        }
         if (requireScriptApiReady && !isScriptApiReady()) {
             return Result.failure(IllegalStateException("微信联系人数据库尚未就绪，请稍后重试"))
         }
@@ -1682,20 +1660,29 @@ object ScriptPluginRuntime {
             // Async entry scripts can finish between initial detection and plugin registration.
             refreshCallbacks(plugin.id, interpreter)
             notifyPluginCatalogChanged()
-        }.onFailure {
-            pendingWaBridge?.dispose()
-            pendingInterpreter?.let { closeInterpreter(it, plugin.id) }
+        }.onFailure { failure ->
+            runCatching { pendingWaBridge?.dispose() }.onFailure(failure::addSuppressed)
+            runCatching { currentBridge.unhookPlugin(plugin.id) }.onFailure(failure::addSuppressed)
+            runCatching { pendingInterpreter?.let { closeInterpreter(it, plugin.id) } }
+                .onFailure(failure::addSuppressed)
             loadedPlugins.remove(plugin.id)
-            if (!hasHandleMsgCallbacks()) ScriptMessageHook.clearPendingMessages()
-            updateProtobufPacketListener()
-            currentBridge.unhookPlugin(plugin.id)
-            val failure = it
+            runCatching {
+                if (!hasHandleMsgCallbacks()) ScriptMessageHook.clearPendingMessages()
+                updateProtobufPacketListener()
+            }.onFailure(failure::addSuppressed)
             h.Hchat.utils.HLog.e(
                 "$TAG 插件加载失败: ${plugin.name} ${failure.message}" +
                     migrationHint(failure),
                 failure
             )
             writePluginLoadError(plugin, failure)
+            mainHandler.post {
+                runCatching {
+                    val reason = failure.message?.lineSequence()?.firstOrNull()?.takeIf(String::isNotBlank)
+                        ?: failure.javaClass.simpleName
+                    Toast.makeText(context, "加载 ${plugin.name} 失败：$reason", Toast.LENGTH_LONG).show()
+                }.onFailure { h.Hchat.utils.HLog.e("$TAG 无法显示插件加载失败提示", it) }
+            }
             notifyPluginCatalogChanged()
         }
     }
@@ -1772,6 +1759,9 @@ object ScriptPluginRuntime {
     }
 
     private fun currentBridge(context: Context): ScriptPluginBridge {
+        check(LegacyHostProcessState.isWeChatHostProcess()) {
+            "未注入微信宿主进程，禁止创建脚本桥接器"
+        }
         return bridge ?: ScriptPluginBridge(
             context.applicationContext ?: context,
             context.classLoader,
@@ -1796,6 +1786,7 @@ object ScriptPluginRuntime {
         val hostVerClient = version?.clientVersion.orEmpty()
         RustScriptLibrary.prepare(currentBridge.hostContext)
         val interpreter = Interpreter()
+        synchronized(interpreterLocks) { interpreterOwners[interpreter] = plugin.id }
         return try { interpreter.apply {
             setCallbackErrorHandler { method, error ->
                 h.Hchat.utils.HLog.e("$TAG [${plugin.name}] 脚本回调失败: $method", error)
@@ -1891,6 +1882,7 @@ object ScriptPluginRuntime {
                 import me.hd.wauxv.plugin.api.callback.PluginCallBack;
                 import de.robv.android.xposed.XC_MethodHook;
                 import de.robv.android.xposed.XposedBridge;
+                import de.robv.android.xposed.XposedHelpers;
                 import me.yun.silk.AacCodec;
                 import me.yun.silk.SilkCodec;
                 import me.yun.silk.utils.Conversion;
@@ -2227,50 +2219,6 @@ object ScriptPluginRuntime {
         }
     }
 
-    private fun readPluginMeta(pluginDir: File): Properties {
-        val properties = Properties()
-        val info = File(pluginDir, "info.prop")
-        if (!info.isFile) return properties
-        runCatching {
-            info.reader(Charsets.UTF_8).use { properties.load(it) }
-        }.onFailure {
-            h.Hchat.utils.HLog.e("$TAG 读取插件信息失败: ${pluginDir.name} ${it.message}", it)
-        }
-        return properties
-    }
-
-    private fun parseProcessScope(pluginId: String, rawValue: String?): Set<String> {
-        if (rawValue.isNullOrBlank()) return setOf(PROCESS_MAIN)
-        val result = LinkedHashSet<String>()
-        val values = rawValue.lowercase(Locale.US)
-            .split(Regex("[,;|\\s]+"))
-            .filter { it.isNotBlank() }
-        val invalid = values.filterNot {
-            it == PROCESS_MAIN || it == PROCESS_APPBRAND || it == "all"
-        }
-        if (invalid.isNotEmpty()) {
-            val warningKey = "$pluginId:${rawValue.trim()}"
-            if (invalidProcessWarnings.add(warningKey)) {
-                h.Hchat.utils.HLog.e(
-                    "$TAG 插件进程配置无效，已拒绝加载: plugin=$pluginId process=${rawValue.trim()}"
-                )
-            }
-            return emptySet()
-        }
-        values.forEach { value ->
-            when (value) {
-                PROCESS_MAIN -> result += PROCESS_MAIN
-                PROCESS_APPBRAND -> result += PROCESS_APPBRAND
-                "all" -> {
-                    result += PROCESS_MAIN
-                    result += PROCESS_APPBRAND
-                }
-            }
-        }
-        if (result.isEmpty()) return setOf(PROCESS_MAIN)
-        return result
-    }
-
     private fun supportsProcess(plugin: ScriptPlugin, process: String): Boolean {
         return process in plugin.processScope
     }
@@ -2306,7 +2254,8 @@ object ScriptPluginRuntime {
         val lock = interpreterLock(interpreter)
         lock.lock()
         return try {
-            block()
+            val owner = synchronized(interpreterLocks) { interpreterOwners[interpreter] }
+            if (owner == null) block() else LegacyHookFacade.withPlugin(owner, block)
         } finally {
             lock.unlock()
         }
@@ -2439,7 +2388,15 @@ object ScriptPluginRuntime {
                 CREATE or DELETE or MOVED_TO or MOVED_FROM or DELETE_SELF or MOVE_SELF
             ) {
                 override fun onEvent(event: Int, path: String?) {
-                    refreshPluginDirObservers(root)
+                    synchronized(this@ScriptPluginRuntime) {
+                        if (path != null && event and (MOVED_TO or MOVED_FROM or DELETE) != 0) {
+                            pluginDirObservers.remove(path)?.stopWatching()
+                        }
+                        refreshPluginDirObservers(root)
+                        if (path != null && event and (MOVED_TO or MOVED_FROM or DELETE) != 0) {
+                            schedulePluginReload(path)
+                        }
+                    }
                     notifyPluginCatalogChanged()
                 }
             }.also { it.startWatching() }
@@ -2451,7 +2408,7 @@ object ScriptPluginRuntime {
     private fun refreshPluginDirObservers(root: File) {
         val currentIds = root.listFiles()
             ?.asSequence()
-            ?.filter(::isPluginDirectory)
+            ?.filter(ScriptPluginStorage::isPluginDirectory)
             ?.map { it.name }
             ?.toSet()
             ?: emptySet()
@@ -2461,7 +2418,7 @@ object ScriptPluginRuntime {
             reloadTasks.remove(pluginId)?.let { mainHandler.removeCallbacks(it) }
         }
         root.listFiles()
-            ?.filter(::isPluginDirectory)
+            ?.filter(ScriptPluginStorage::isPluginDirectory)
             ?.forEach { dir ->
                 if (pluginDirObservers.containsKey(dir.name)) return@forEach
                 val observer = object : FileObserver(
@@ -2489,10 +2446,6 @@ object ScriptPluginRuntime {
             }
     }
 
-    private fun isPluginDirectory(file: File): Boolean {
-        return file.isDirectory && !AGENT_TRANSACTION_DIRECTORY.matches(file.name)
-    }
-
     private fun schedulePluginReload(pluginId: String) {
         if (!loadedPlugins.containsKey(pluginId)) return
         val context = appContext ?: return
@@ -2506,7 +2459,15 @@ object ScriptPluginRuntime {
 
     private fun reloadPluginFromFileChange(context: Context, pluginId: String) {
         Thread({
-            val result = reloadPlugin(context, pluginId)
+            val result = runCatching {
+                ScriptPluginTransactionCoordinator.withPluginLocks(context, listOf(pluginId)) {
+                    if (!File(File(scriptDir(context), pluginId), MAIN_FILE).isFile) {
+                        unloadPlugin(pluginId).getOrThrow()
+                    } else {
+                        reloadPlugin(context, pluginId).getOrThrow()
+                    }
+                }
+            }
             if (result.isFailure) {
                 val plugin = listPlugins(context).firstOrNull { it.id == pluginId }
                 HchatStorage.preferences(context, ScriptPluginSettings.PREFS_NAME)

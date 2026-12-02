@@ -21,9 +21,9 @@ class AutoOriginalImageFeature : BaseFeature() {
 
     override fun name(): String = "自动勾选原图"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(AutoOriginalImageSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        AutoOriginalImageSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = AutoOriginalImageRuntime(context)

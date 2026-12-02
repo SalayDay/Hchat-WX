@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.system.Os
 import h.Hchat.hooks.items.script.agent.ScriptPluginAgentWorkspaceTools
+import h.Hchat.hooks.items.script.legacy.LegacyHostProcessState
+import h.Hchat.hooks.items.script.storage.ScriptPluginStorage
 import h.Hchat.preferences.HchatStorage
 import h.Hchat.utils.HLog
 import org.json.JSONArray
@@ -223,7 +225,7 @@ object ScriptPluginManager {
     @JvmStatic
     fun listForDisplay(context: Context): List<ManagedPlugin> {
         val state = readDisplayState(context)
-        return sortForDisplay(ScriptPluginRuntime.listPlugins(context), state).map { plugin ->
+        return sortForDisplay(ScriptPluginStorage.listPlugins(context), state).map { plugin ->
             ManagedPlugin(plugin, plugin.id in state.pinned)
         }
     }
@@ -261,7 +263,7 @@ object ScriptPluginManager {
     fun setPinned(context: Context, pluginIds: Collection<String>, pinned: Boolean): Result<Unit> {
         return runCatching {
             ScriptPluginTransactionCoordinator.withPluginLocks(context, pluginIds) {
-                val existingIds = ScriptPluginRuntime.listPlugins(context).map { it.id }.toSet()
+                val existingIds = ScriptPluginStorage.listPlugins(context).map { it.id }.toSet()
                 val requestedIds = pluginIds.toCollection(LinkedHashSet())
                 require(requestedIds.isNotEmpty()) { "未选择插件" }
                 require(requestedIds.all { it in existingIds }) {
@@ -282,7 +284,7 @@ object ScriptPluginManager {
         return runCatching {
             ScriptPluginTransactionCoordinator.withPluginLocks(context, orderedPluginIds) {
                 require(orderedPluginIds.size == orderedPluginIds.toSet().size) { "插件顺序包含重复 ID" }
-                val plugins = ScriptPluginRuntime.listPlugins(context)
+                val plugins = ScriptPluginStorage.listPlugins(context)
                 val existingIds = plugins.map { it.id }.toSet()
                 require(orderedPluginIds.all { it in existingIds }) {
                     "插件顺序包含不存在的 ID: ${(orderedPluginIds.toSet() - existingIds).joinToString()}"
@@ -302,7 +304,7 @@ object ScriptPluginManager {
         return runCatching {
             ScriptPluginTransactionCoordinator.withPluginLocks(context, emptyList()) {
                 recoverInterruptedOperations(context).getOrThrow()
-                val existingIds = ScriptPluginRuntime.listPlugins(context).map { it.id }.toSet()
+                val existingIds = ScriptPluginStorage.listPlugins(context).map { it.id }.toSet()
                 val state = readDisplayState(context)
                 val staleOrder = state.order.filterNot { it in existingIds }.toSet()
                 val stalePinned = state.pinned.filterNot { it in existingIds }.toSet()
@@ -352,8 +354,8 @@ object ScriptPluginManager {
             }
             properties.setProperty("name", normalizedName)
             writePropertiesAtomically(info, properties)
-            ScriptPluginRuntime.refreshPluginObserver(context, pluginId)
-            ScriptPluginRuntime.listPlugins(context).firstOrNull { it.id == pluginId }
+            refreshHostPluginObserver(context, pluginId)
+            ScriptPluginStorage.listPlugins(context).firstOrNull { it.id == pluginId }
                 ?: error("重命名后未找到插件: $pluginId")
         }
     }
@@ -426,7 +428,7 @@ object ScriptPluginManager {
                     throw error
                 }
                 ids.forEach { id ->
-                    runCatching { ScriptPluginRuntime.refreshPluginObserver(context, id) }
+                    runCatching { refreshHostPluginObserver(context, id) }
                         .onFailure { error -> HLog.e("$TAG 刷新已删除插件观察器失败: $id", error) }
                 }
 
@@ -454,7 +456,7 @@ object ScriptPluginManager {
         recoverInterruptedOperations(context).getOrThrow()
         ScriptPluginTransactionCoordinator.withPluginLocks(context, requestedIds) {
             val root = securePluginRoot(context)
-            val pluginsById = ScriptPluginRuntime.listPlugins(context).associateBy { it.id }
+            val pluginsById = ScriptPluginStorage.listPlugins(context).associateBy { it.id }
             require(requestedIds.all { it in pluginsById }) {
                 "包含不存在的插件: ${(requestedIds.toSet() - pluginsById.keys).joinToString()}"
             }
@@ -624,8 +626,10 @@ object ScriptPluginManager {
                     }
                 )
                 writeOperationJournal(transaction, journal)
-                disablePlugins(context, selectedIds, enabledBefore)
                 mutationStarted = true
+                val editor = preferences(context).edit()
+                selectedIds.forEach { editor.putBoolean(ScriptPluginSettings.pluginEnableKey(it), false) }
+                check(editor.commit()) { "写入导入插件默认禁用状态失败" }
                 for (selection in selected) {
                     if (selection.existed) {
                         val backup = File(backupRoot, selection.candidate.id)
@@ -655,13 +659,6 @@ object ScriptPluginManager {
                 }
                 throw error
             }
-            selected.forEach { selection ->
-                runCatching { ScriptPluginRuntime.refreshPluginObserver(context, selection.candidate.id) }
-                    .onFailure { error ->
-                        HLog.e("$TAG 刷新导入插件观察器失败: ${selection.candidate.id}", error)
-                    }
-            }
-
             var cleanupPending: String? = null
             runCatching { deleteSecureTree(transaction) }
                 .onFailure { error ->
@@ -694,6 +691,12 @@ object ScriptPluginManager {
             }
         } finally {
             activeImportSessions -= sessionId
+        }
+    }
+
+    private fun refreshHostPluginObserver(context: Context, pluginId: String) {
+        if (LegacyHostProcessState.isWeChatHostProcess()) {
+            ScriptPluginRuntime.refreshPluginObserver(context, pluginId)
         }
     }
 
@@ -792,7 +795,9 @@ object ScriptPluginManager {
         val disabled = ArrayList<String>()
         try {
             for (id in pluginIds) {
-                ScriptPluginRuntime.setPluginEnabled(context, id, false).getOrThrow()
+                if (LegacyHostProcessState.isWeChatHostProcess()) {
+                    ScriptPluginRuntime.setPluginEnabled(context, id, false).getOrThrow()
+                }
                 disabled += id
             }
         } catch (error: Throwable) {
@@ -814,7 +819,7 @@ object ScriptPluginManager {
             val target = File(root, id)
             runCatching { moveAtomically(source, target, "恢复插件目录失败: $id") }
                 .onFailure { if (firstFailure == null) firstFailure = it }
-            runCatching { ScriptPluginRuntime.refreshPluginObserver(context, id) }
+            runCatching { refreshHostPluginObserver(context, id) }
                 .onFailure { if (firstFailure == null) firstFailure = it }
         }
         if (firstFailure == null) {
@@ -861,11 +866,9 @@ object ScriptPluginManager {
             val target = selections.first { it.candidate.id == id }.target
             runCatching { moveAtomically(backup, target, "恢复旧插件失败: $id") }
                 .onFailure { if (firstFailure == null) firstFailure = it }
-            runCatching { ScriptPluginRuntime.refreshPluginObserver(context, id) }
-                .onFailure { if (firstFailure == null) firstFailure = it }
         }
         if (firstFailure == null) {
-            runCatching { restorePluginEnableStates(context, enabledBefore) }
+            runCatching { restorePluginEnableStates(context, enabledBefore, resumeRuntime = false) }
                 .onFailure { if (firstFailure == null) firstFailure = it }
             runCatching { restoreDisplayStateRaw(context, displayStateRaw) }
                 .onFailure { if (firstFailure == null) firstFailure = it }
@@ -899,7 +902,7 @@ object ScriptPluginManager {
         }
         restoreJournalPluginSettings(context, journal)
         journal.pluginIds.forEach { id ->
-            runCatching { ScriptPluginRuntime.refreshPluginObserver(context, id) }
+            runCatching { refreshHostPluginObserver(context, id) }
                 .onFailure { error -> HLog.e("$TAG 刷新恢复插件观察器失败: $id", error) }
         }
         deleteSecureTree(transaction)
@@ -943,10 +946,6 @@ object ScriptPluginManager {
             }
         }
         restoreJournalPluginSettings(context, journal)
-        journal.pluginIds.forEach { id ->
-            runCatching { ScriptPluginRuntime.refreshPluginObserver(context, id) }
-                .onFailure { error -> HLog.e("$TAG 刷新恢复插件观察器失败: $id", error) }
-        }
         deleteSecureTree(transaction)
     }
 
@@ -1106,7 +1105,8 @@ object ScriptPluginManager {
 
     private fun restorePluginEnableStates(
         context: Context,
-        states: Map<String, PluginEnableState>
+        states: Map<String, PluginEnableState>,
+        resumeRuntime: Boolean = true
     ) {
         if (states.isEmpty()) return
         val editor = preferences(context).edit()
@@ -1115,6 +1115,7 @@ object ScriptPluginManager {
             if (state.configured) editor.putBoolean(key, state.enabled) else editor.remove(key)
         }
         check(editor.commit()) { "恢复插件启用配置失败" }
+        if (!resumeRuntime || !LegacyHostProcessState.isWeChatHostProcess()) return
         var firstFailure: Throwable? = null
         states.filterValues { it.enabled && it.directoryExisted }.keys.forEach { id ->
             runCatching { ScriptPluginRuntime.setPluginEnabled(context, id, true).getOrThrow() }
@@ -1387,7 +1388,7 @@ object ScriptPluginManager {
     }
 
     private fun securePluginRoot(context: Context): File {
-        val requestedRoot = ScriptPluginRuntime.ensureDirs(context).absoluteFile
+        val requestedRoot = ScriptPluginStorage.ensureDirs(context).absoluteFile
         require(!isSymbolicLink(requestedRoot)) { "脚本插件根目录不能是符号链接" }
         val root = requestedRoot.canonicalFile
         require(requestedRoot == root) { "脚本插件根目录路径不安全" }

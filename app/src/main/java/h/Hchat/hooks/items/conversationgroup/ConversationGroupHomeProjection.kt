@@ -23,6 +23,7 @@ import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -31,6 +32,10 @@ import java.util.concurrent.atomic.AtomicInteger
 internal object ConversationGroupHomeProjection {
     private const val TAG = "[Hchat:ConversationGroupHome]"
     private const val CACHE = "homepage_projection_v2"
+/** 只在前几页打印投影日志，避免首页滚动时反复拼字符串。 */
+private const val SAMPLE_LOG_PAGES = 4
+/** 日志里最多附带几条会话名。 */
+private const val SAMPLE_LIMIT = 5
     private val lifecycleLock = Any()
     @Volatile private var lifecycleGeneration = 0L
     private data class Installation(val lifecycle: Long, val hooks: Long)
@@ -48,7 +53,17 @@ internal object ConversationGroupHomeProjection {
     private val deferredRefreshers = WeakHashMap<Any, Installation>()
     private var refreshOnNextCapture: Installation? = null
     private val main = Handler(Looper.getMainLooper())
-    @Volatile private var hiddenIds: () -> Set<String> = { emptySet() }
+    /**
+     * 首页隐藏会话的基础来源，由聊天分组功能通过 [install] 注入。
+     *
+     * 这里只保存"基础"一份，其他功能（如密友）的隐藏集合走 [extraHidden]，
+     * 互不覆盖：谁先安装都不会把别人的过滤规则顶掉。
+     */
+    @Volatile private var baseHidden: () -> Set<String> = { emptySet() }
+
+    /** 其它功能注册的隐藏来源；元素是各自的 volatile 快照读取器，本身不做磁盘/反射。 */
+    private val extraHidden = CopyOnWriteArrayList<() -> Set<String>>()
+
     @Volatile private var legacyStorage: WeakReference<Any>? = null
     @Volatile private var tabFilter: () -> ConversationTabFilter? = { null }
     private data class QueryScope(val installation: Installation, val filter: ConversationTabFilter?, var rootApplied: Boolean = false)
@@ -62,6 +77,60 @@ internal object ConversationGroupHomeProjection {
     private var delayedTabRefresh: Runnable? = null
 
     fun setTabFilter(provider: () -> ConversationTabFilter?) = synchronized(lifecycleLock) { tabFilter = provider }
+
+    /**
+     * 追加一个隐藏会话来源，返回注销句柄。
+     *
+     * 与 [install] 的 `hidden` 参数是**叠加**关系而不是替换：聊天分组自己的过滤规则
+     * 仍然生效，密友之类的功能只追加自己的集合。provider 必须返回**内存快照**
+     * （例如从 volatile 字段读出的 Set），不能在里面查库或做反射——它会在首页
+     * 每一行过滤时被调用。
+     */
+    fun addHiddenProvider(provider: () -> Set<String>): AutoCloseable {
+        if (extraHidden.none { it === provider }) extraHidden.add(provider)
+        return AutoCloseable { removeHiddenProvider(provider) }
+    }
+
+    fun removeHiddenProvider(provider: () -> Set<String>) {
+        extraHidden.removeAll { it === provider }
+        notifyHiddenChanged()
+    }
+
+    /**
+     * 隐藏集合发生变化（解锁/上锁、名单增删）后调用：请求一次首页重查。
+     *
+     * 内部复用现有 [refresh] 的合并与"未捕获到刷新入口就延迟重放"逻辑，
+     * 不会在消息线程或后台线程直接重排列表。
+     */
+    fun notifyHiddenChanged() {
+        refresh()
+    }
+
+    /**
+     * 当前生效的隐藏集合。
+     *
+     * 热路径上的三条快路径：没有额外来源时零分配；只有密友一家且基础集合为空时
+     * 直接返回它的快照；其余情况才做一次合并（集合本身很小）。
+     */
+    private fun currentHidden(): Set<String> {
+        val extras = extraHidden
+        if (extras.isEmpty()) return baseHidden()
+        if (extras.size == 1) {
+            val only = extras[0]()
+            val base = baseHidden()
+            if (base.isEmpty()) return only
+            if (only.isEmpty()) return base
+            return LinkedHashSet<String>(base.size + only.size).apply {
+                addAll(base)
+                addAll(only)
+            }
+        }
+        val merged = LinkedHashSet<String>()
+        merged.addAll(baseHidden())
+        for (provider in extras) merged.addAll(provider())
+        return merged
+    }
+
 
     /**
      * 微信所有 Storage 对象都用 {@code field_<name>} 暴露字段，这比 {@code convertTo()} 稳定得多。
@@ -101,10 +170,35 @@ internal object ConversationGroupHomeProjection {
         return runCatching { KavaReflector.readField(field, receiver) as? String }.getOrNull()
     }
 
-    private fun readStorageInt(receiver: Any?, name: String): Int? {
+    /**
+     * 热路径字段槽位缓存：避开 storageField() 每次拼的 "class#field" 串。
+     *
+     * 首页分页投影每行要读 unread / unreadMute / verifyFlag 三个 int，
+     * 原来每个都走一遍字符串拼接 + 字典查找；现在按 Class 缓存三个 Field。
+     */
+    private const val SLOT_UNREAD = 0
+    private const val SLOT_UNREAD_MUTE = 1
+    private const val SLOT_VERIFY = 2
+    private object MissingSlotField
+    private val intSlots = ConcurrentHashMap<Class<*>, Array<Any>>()
+
+    private fun intField(receiver: Any?, slot: Int): Field? {
         if (receiver == null) return null
-        val field = storageField(receiver.javaClass, name) ?: return null
-        return runCatching { (KavaReflector.readField(field, receiver) as? Number)?.toInt() }.getOrNull()
+        val clazz = receiver.javaClass
+        val cached = intSlots[clazz]
+        val holder = cached ?: arrayOf(
+            storageField(clazz, "field_unReadCount") ?: MissingSlotField,
+            storageField(clazz, "field_unReadMuteCount") ?: MissingSlotField,
+            storageField(clazz, "field_verifyFlag") ?: MissingSlotField
+        ).also { if (intSlots.size < 512) intSlots[clazz] = it }
+        return holder[slot] as? Field
+    }
+
+    /** 读不到字段时按 0 处理，与旧行为 `?: 0` 一致。 */
+    private fun readSlotInt(receiver: Any?, slot: Int): Int {
+        val field = intField(receiver, slot) ?: return 0
+        return runCatching { (KavaReflector.readField(field, receiver) as? Number)?.toInt() ?: 0 }
+            .getOrDefault(0)
     }
     fun hasTabFilterInQuery(): Boolean = queryScopes.get()?.lastOrNull()
         ?.takeIf { isActive(it.installation) }?.filter?.active == true
@@ -182,7 +276,7 @@ internal object ConversationGroupHomeProjection {
         val installation = installation()
         synchronized(lifecycleLock) {
             if (!isActive(installation)) throw CancellationException("首页安装代次已失效")
-            if (hidden != null) hiddenIds = hidden
+            if (hidden != null) baseHidden = hidden
         }
         val prefs = DexMethodCache.prefs(context.hostContext(), "Hchat_conversation_group_home_cache")
         val runtime = DexMethodCache.runtimeKey(context.hostContext(), context.hostClassLoader())
@@ -287,16 +381,20 @@ internal object ConversationGroupHomeProjection {
                 .firstOrNull { it.name == "convertTo" && it.parameterTypes.isEmpty() }
                 ?.let { KavaReflector.accessible(it) }
 
-            fun username(row: Any?): String? {
-                val native = KavaReflector.readField(conversation, row) ?: return null
+            /** 已经拿到 native 存储对象时直接用它，避免重复读 conversation 字段。 */
+            fun usernameOf(native: Any?): String? {
+                if (native == null) return null
                 readStorageString(native, "field_username")?.takeIf { it.isNotEmpty() }?.let { return it }
                 // 回退：convertTo 是 Storage 对象的公开序列化接口，但只导出部分列。
                 val values = convertTo?.let { runCatching { KavaReflector.invoke(it, native) }.getOrNull() }
                     as? android.content.ContentValues
                 return values?.getAsString("username")
             }
-            hook(page, ModernPageHook(installation, updates, listField, conversation, contact, ::username), installation)
-            hook(visible, RowVisibilityHook(installation, conversation, contact, ::username), installation)
+
+            fun username(row: Any?): String? =
+                usernameOf(KavaReflector.readField(conversation, row))
+            hook(page, ModernPageHook(installation, updates, listField, conversation, contact, ::usernameOf), installation)
+            hook(visible, RowVisibilityHook(installation, conversation, contact, ::username, ::usernameOf), installation)
         }
         updates.forEach { update ->
             // 上游同步：增量更新之前先挂"绑定通知"回调，才能稳定拿到刷新入口。
@@ -493,7 +591,8 @@ internal object ConversationGroupHomeProjection {
         deferredRefreshers.clear()
         refreshOnNextCapture = null
         legacyStorage = null
-        hiddenIds = { emptySet() }
+        baseHidden = { emptySet() }
+        extraHidden.clear()
         tabFilter = { null }
         refreshTask?.let(main::removeCallbacks)
         delayedTabRefresh?.let(main::removeCallbacks)
@@ -564,7 +663,7 @@ internal object ConversationGroupHomeProjection {
             // 作用域外被调用，于是旧逻辑每次都直接 return，谓词永远进不了 SQL，
             // 标签过滤就只剩下"逐行隐藏"，公众号这类需要"主动保留"的分组必然空白。
             val filter = tabFilter()
-            val hidden = hiddenIds()
+            val hidden = currentHidden()
             if (filter?.active == true) {
                 val rewritten = filter.rootWhere(original)
                 outcome = rewritten
@@ -581,7 +680,7 @@ internal object ConversationGroupHomeProjection {
         }
     }
 
-    private class ModernPageHook(private val installation: Installation, private val updates: List<Method>, private val listField: Field, private val conversation: Field, private val contact: Field?, private val username: (Any?) -> String?) : XposedInterface.Hooker {
+    private class ModernPageHook(private val installation: Installation, private val updates: List<Method>, private val listField: Field, private val conversation: Field, private val contact: Field?, private val usernameOf: (Any?) -> String?) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
 
             val entered = isActive(installation)
@@ -597,24 +696,27 @@ internal object ConversationGroupHomeProjection {
                 // 因此这里对分页结果再做一次投影，作为最终保底。
                 val filter = tabFilter()
                 val active = filter?.active == true
-                val hidden = hiddenIds()
+                val hidden = currentHidden()
                 if (!active && hidden.isEmpty()) return outcome
                 runCatching {
                     val result = outcome ?: return outcome
                     val rows = KavaReflector.readField(listField, result) as? List<*> ?: return outcome
                     if (rows.isEmpty()) return outcome
-                    val logPage = pageLogs.incrementAndGet() <= 4
+                    val logPage = pageLogs.incrementAndGet() <= SAMPLE_LOG_PAGES
                     // 这里是微信首页的绑定路径，逐行反射本身就是免费不了的开销。
-                    // 原来每行要算两次 username（一次过滤、一次日志样本），日志那次还
-                    // 多走一遍 convertTo 兜底。改成只算一次、样本顺手攒着。
+                    // 与旧实现相比：
+                    // 1) native 存储对象只读一次并直接交给 usernameOf，不再重复读 conversation；
+                    // 2) unread / unreadMute / verifyFlag 走 Class 槽位缓存，不再每行拼字符串；
+                    // 3) 样本 StringBuilder 只在前 SAMPLE_LOG_PAGES 页才分配。
                     val keep = ArrayList<Any?>(rows.size)
-                    val sample = StringBuilder()
-                    for ((index, row) in rows.withIndex()) {
+                    val sample = if (logPage) StringBuilder() else null
+                    for (index in 0 until rows.size) {
+                        val row = rows[index]
                         val native = KavaReflector.readField(conversation, row)
-                        val name = username(row)
-                        if (logPage && index < 5) {
+                        val name = usernameOf(native)
+                        if (sample != null && index < SAMPLE_LIMIT) {
                             if (sample.isNotEmpty()) sample.append(',')
-                            sample.append(name.orEmpty())
+                            sample.append(name ?: "?")
                         }
                         // 读不到会话名时保留：宁可多显示一行，也不要把整页误判成某一类。
                         if (name.isNullOrEmpty()) {
@@ -631,9 +733,9 @@ internal object ConversationGroupHomeProjection {
                         val verify = contact?.let { KavaReflector.readField(it, row) }
                         if (current.accepts(
                                 name,
-                                readStorageInt(native, "field_unReadCount") ?: 0,
-                                readStorageInt(native, "field_unReadMuteCount") ?: 0,
-                                readStorageInt(verify, "field_verifyFlag") ?: 0
+                                readSlotInt(native, SLOT_UNREAD),
+                                readSlotInt(native, SLOT_UNREAD_MUTE),
+                                readSlotInt(verify, SLOT_VERIFY)
                             )
                         ) {
                             keep += row
@@ -641,7 +743,7 @@ internal object ConversationGroupHomeProjection {
                     }
                     if (logPage) {
                         HLog.e("$TAG 分页投影 tab=${filter?.tab?.kind} rows=${rows.size} keep=${keep.size} " +
-                            "sample=$sample")
+                            "sample=${sample?.toString().orEmpty()}")
                     }
                     if (keep.size != rows.size) {
                         if (rows is MutableList<*>) {
@@ -662,7 +764,7 @@ internal object ConversationGroupHomeProjection {
         }
     }
 
-    private class RowVisibilityHook(private val installation: Installation, private val conversation: Field, private val contact: Field?, private val username: (Any?) -> String?) : XposedInterface.Hooker {
+    private class RowVisibilityHook(private val installation: Installation, private val conversation: Field, private val contact: Field?, private val username: (Any?) -> String?, private val usernameOf: (Any?) -> String?) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
             var outcome = chain.proceed()
             val args = chain.args
@@ -673,7 +775,7 @@ internal object ConversationGroupHomeProjection {
                 val row = args.firstOrNull()
                 val native = KavaReflector.readField(conversation, row)
                 val nativeContact = contact?.let { KavaReflector.readField(it, row) }
-                val name = username(row)
+                val name = usernameOf(native)
                 if (name.isNullOrEmpty()) {
                     // 拿不到会话名时不要隐藏：否则会被当成"不是群、不是公众号"，
                     // 整页都被归进私聊，其他分组就永远空白。
@@ -682,16 +784,16 @@ internal object ConversationGroupHomeProjection {
                     }
                     return outcome
                 }
-                val unread = readStorageInt(native, "field_unReadCount") ?: 0
-                val muted = readStorageInt(native, "field_unReadMuteCount") ?: 0
-                val verify = readStorageInt(nativeContact, "field_verifyFlag") ?: 0
+                val unread = readSlotInt(native, SLOT_UNREAD)
+                val muted = readSlotInt(native, SLOT_UNREAD_MUTE)
+                val verify = readSlotInt(nativeContact, SLOT_VERIFY)
                 if (probeLogged.compareAndSet(false, true)) {
                     HLog.e("$TAG 标签判定样本 user=$name unread=$unread muted=$muted verify=$verify tab=${filter.tab.kind}")
                 }
                 outcome = filter.accepts(name, unread, muted, verify)
                 return outcome
             }
-            val hidden = hiddenIds()
+            val hidden = currentHidden()
             if (hidden.isNotEmpty() && username(args.firstOrNull()) in hidden) outcome = false
             return outcome
         }

@@ -46,16 +46,32 @@ object DexInstallScheduler {
     private val readyLevel = AtomicInteger(0)
     private val stateLock = Any()
     private val dexKitExecutionLock = Any()
-    private val executor = ThreadPoolExecutor(
+    @Volatile private var releaseNative: Runnable? = null
+    private val executor: ThreadPoolExecutor = object : ThreadPoolExecutor(
         1, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue<Runnable>(),
-        { runnable -> Thread(runnable, "Hchat-DexInstall").apply {
-            isDaemon = true
-            // 冷启动必现掉帧的主因之一：这个线程串行跑几十个功能的 DexKit 全量定位，
-            // 是纯 CPU 密集任务。默认优先级和微信主线程相同，会直接抢首页渲染的 CPU，
-            // 表现是"每次冷启动首页持续掉帧"。降到后台优先级，让主线程先跑完首帧。
+        { runnable -> Thread({
+            // setThreadPriority acts on the calling thread; apply{} here changed the thread
+            // that constructed this executor (often Android's main thread), not the worker.
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
-        } }
-    )
+            runnable.run()
+        }, "Hchat-DexInstall").apply { isDaemon = true } }
+    ) {
+        override fun afterExecute(task: Runnable, failure: Throwable?) {
+            super.afterExecute(task, failure)
+            synchronized(dexKitExecutionLock) { releaseIfQueueDrained() }
+        }
+    }
+
+    @JvmStatic fun registerNativeRelease(release: Runnable) { releaseNative = release }
+
+    private fun releaseIfQueueDrained() {
+        if (executor.queue.isNotEmpty()) return
+        try {
+            releaseNative?.run()
+        } catch (failure: Throwable) {
+            HLog.e("$TAG DexKit 资源回收失败", failure)
+        }
+    }
 
     fun schedule(
         key: String,
@@ -109,8 +125,13 @@ object DexInstallScheduler {
     fun runDexKitTask(task: Runnable) {
         val registry = HookRegistry.get()
         val generation = registry.installationGeneration()
+        val nested = Thread.holdsLock(dexKitExecutionLock)
         synchronized(dexKitExecutionLock) {
-            registry.withInstallationGeneration(generation) { task.run() }
+            try {
+                registry.withInstallationGeneration(generation) { task.run() }
+            } finally {
+                if (!nested) releaseIfQueueDrained()
+            }
         }
     }
 

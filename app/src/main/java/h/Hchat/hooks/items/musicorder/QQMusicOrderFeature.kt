@@ -13,9 +13,9 @@ class QQMusicOrderFeature : BaseFeature() {
 
     override fun name(): String = "QQ点歌"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(QQMusicOrderSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        QQMusicOrderSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         scheduleSendButtonHook(context)

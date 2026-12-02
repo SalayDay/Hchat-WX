@@ -38,9 +38,9 @@ class MomentsKeywordBlockFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈关键词屏蔽"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsKeywordBlockSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsKeywordBlockSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = MomentsKeywordBlockRuntime(context, ::logFeatureError)

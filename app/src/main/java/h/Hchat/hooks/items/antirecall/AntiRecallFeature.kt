@@ -55,9 +55,9 @@ class AntiRecallFeature : BaseFeature() {
 
     override fun name(): String = "防撤回"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(AntiRecallSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        AntiRecallSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         methodCachePrefs = DexMethodCache.prefs(context.hostContext(), "Hchat_anti_recall_method_cache")

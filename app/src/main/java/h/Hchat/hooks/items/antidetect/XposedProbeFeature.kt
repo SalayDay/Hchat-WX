@@ -44,6 +44,13 @@ class XposedProbeFeature : BaseFeature() {
     override fun featureId() = ID
     override fun name() = "伪装Xposed探测"
 
+    override fun settingsProviders(): List<FeatureSettingsProvider> = listOf(
+        object : SimpleFeatureSettingsProvider(
+            ID, name(), "微信扫描安装应用探测 Xposed/LSPosed 环境时，把模块管理器从结果中摘除。默认开启。",
+            FeatureSettingsProvider.CATEGORY_ENHANCE
+        ) {}
+    )
+
     /**
      * PackageManager 查询虽是低频，但仍走热路径缓存：
      * `getInstalledPackages` 在微信启动和设置页会连发几十次，每次读配置文件不值当。
@@ -51,17 +58,6 @@ class XposedProbeFeature : BaseFeature() {
     @Volatile
     private var enabled: () -> Boolean = { DEFAULT_ENABLED }
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(
-            object : SimpleFeatureSettingsProvider(
-                ID,
-                name(),
-                "微信扫描安装应用探测 Xposed/LSPosed 环境时，把模块管理器从结果中摘除，" +
-                    "伪装成干净环境。默认开启。",
-                FeatureSettingsProvider.CATEGORY_ENHANCE
-            ) {}
-        )
-    }
 
     override fun onFeatureInstall(context: FeatureContext) {
         val config = context.configStore()

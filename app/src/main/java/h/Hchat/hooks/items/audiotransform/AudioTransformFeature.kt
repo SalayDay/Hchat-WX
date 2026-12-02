@@ -8,9 +8,9 @@ class AudioTransformFeature : BaseFeature() {
 
     override fun name(): String = "音频转换"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(AudioTransformSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        AudioTransformSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
     }

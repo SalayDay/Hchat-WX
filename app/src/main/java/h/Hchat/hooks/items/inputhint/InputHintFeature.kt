@@ -25,9 +25,9 @@ class InputHintFeature : BaseFeature() {
 
     override fun name(): String = "输入框提示"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(InputHintSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        InputHintSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = InputHintRuntime(context.hostContext(), context.hostClassLoader(), ::logError)

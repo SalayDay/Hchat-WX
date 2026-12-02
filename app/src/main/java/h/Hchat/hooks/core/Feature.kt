@@ -12,6 +12,8 @@ interface Feature {
         return context.configStore().getGlobalBoolean(featureId() + "_enabled", true)
     }
 
+    fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = emptyList()
+
     @Throws(Throwable::class)
     fun onInit(context: FeatureContext) {
     }

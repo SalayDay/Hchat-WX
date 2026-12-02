@@ -17,9 +17,21 @@ class BottomBarStyleFeature : BaseFeature() {
 
     override fun name(): String = "底栏动效与红点"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(BottomBarStyleSettingsProvider())
+    override fun settingsProviders(): List<FeatureSettingsProvider> = listOf(BottomBarStyleSettingsProvider())
+
+    override fun isEnabled(context: FeatureContext): Boolean {
+        val prefs = h.Hchat.preferences.HchatStorage.preferences(
+            context.hostContext(), h.Hchat.hooks.items.custombottombar.FloatingBottomBarSettings.PREFS_NAME
+        )
+        return prefs.getBoolean(
+            h.Hchat.hooks.items.custombottombar.FloatingBottomBarSettings.KEY_ENABLE,
+            h.Hchat.hooks.items.custombottombar.FloatingBottomBarSettings.DEFAULT_ENABLE
+        ) && prefs.getString(
+            h.Hchat.hooks.items.custombottombar.FloatingBottomBarSettings.KEY_STYLE,
+            h.Hchat.hooks.items.custombottombar.FloatingBottomBarSettings.LEGACY_STYLE_FLOATING
+        ) == h.Hchat.hooks.items.custombottombar.FloatingBottomBarSettings.LEGACY_STYLE_FLOATING
     }
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         // 纯样式项：底栏绘制时自行读取配置，没有需要安装的 hook。

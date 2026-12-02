@@ -67,9 +67,12 @@ class GlobalBackgroundFeature : BaseFeature() {
 
     override fun name(): String = "全局背景"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(GlobalBackgroundSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(GlobalBackgroundSettingsProvider())
+
+    override fun isEnabled(context: FeatureContext): Boolean = context.configStore().getBoolean(
+        ID, KEY_ENABLED, DEFAULT_ENABLED
+    )
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         // 安装结果一律走 boot 缓冲：功能在启动期安装，而日志采集通常是之后才打开。

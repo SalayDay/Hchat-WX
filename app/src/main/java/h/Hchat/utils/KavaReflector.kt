@@ -187,7 +187,7 @@ object KavaReflector {
     fun newInstance(constructor: Constructor<*>?, vararg args: Any?): Any? {
         if (constructor == null) return null
         return runCatching {
-            constructor.isAccessible = true
+            if (!constructor.isAccessible) constructor.isAccessible = true
             constructor.newInstance(*args)
         }.getOrNull()
     }
@@ -221,7 +221,7 @@ object KavaReflector {
             val field = findDeclaredField(current, fieldName)
             if (field != null) {
                 return runCatching {
-                    field.isAccessible = true
+                    if (!field.isAccessible) field.isAccessible = true
                     field.get(receiver)
                 }.getOrNull()
             }
@@ -321,8 +321,15 @@ object KavaReflector {
         }
     }
 
+    /**
+     * 只在尚未开放时调用 [java.lang.reflect.AccessibleObject.setAccessible]。
+     *
+     * 这个方法在消息绑定、数据库变更等热路径上被调用几十万次；`setAccessible(true)`
+     * 每次都会走一遍反射校验（ART 上还有一次 native 往返）。已开放时只读一个布尔值，
+     * 语义不变，但把每绑定的固定开销压到一次字段读取。
+     */
     private fun <T : java.lang.reflect.AccessibleObject> T.accessible(): T {
-        isAccessible = true
+        if (!isAccessible) isAccessible = true
         return this
     }
 }

@@ -35,9 +35,9 @@ class MomentsContactFilterFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈过滤"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsContactFilterSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsContactFilterSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         preferences = HchatStorage.preferences(

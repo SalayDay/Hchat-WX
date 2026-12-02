@@ -65,9 +65,9 @@ class MomentsVideoAutoPlayFeature : BaseFeature() {
 
     override fun name(): String = "禁止朋友圈视频自动播放"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsVideoAutoPlaySettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsVideoAutoPlaySettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         // 只保存引用，不做扫描：让设置页刚打开开关时可以立刻装 hook，不必等微信重启。

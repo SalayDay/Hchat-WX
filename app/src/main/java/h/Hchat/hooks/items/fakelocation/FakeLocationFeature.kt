@@ -24,9 +24,9 @@ class FakeLocationFeature : BaseFeature() {
 
     override fun name(): String = "虚拟定位"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(FakeLocationSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        FakeLocationSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = FakeLocationHooker(context, ::logFeatureError)

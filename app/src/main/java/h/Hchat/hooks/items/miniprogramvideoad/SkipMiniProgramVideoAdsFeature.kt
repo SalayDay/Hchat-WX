@@ -16,9 +16,9 @@ class SkipMiniProgramVideoAdsFeature : BaseFeature() {
 
     override fun name(): String = "跳过小程序视频广告"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(SkipMiniProgramVideoAdsSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        SkipMiniProgramVideoAdsSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         install(context.hostContext(), context.hostClassLoader())

@@ -13,9 +13,9 @@ class TextVoiceFeature : BaseFeature() {
 
     override fun name(): String = "文本转语音"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(TextVoiceSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        TextVoiceSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         val current = TextVoiceRuntime(context, ::logFeatureError)

@@ -719,10 +719,10 @@ object ScriptPluginAgentLocalReverseTools {
         activeExternalBinding?.takeIf { it.sessionId == sessionId && it.dex.isValid }?.let { return it }
         activeExternalBinding?.close()
         activeExternalBinding = null
-        val dex = DexKitBridge.create(file.path)
-        if (!dex.isValid) {
-            dex.close()
-            throw IllegalStateException("DexKit 无法打开目标 APK: ${file.name}")
+        val dex = DexKitBridge.createManagedWithLoader(file.path, 5_000L) {
+            h.Hchat.loader.utils.NativeLibraryLoader().loadDexKit(
+                host.context, ScriptPluginAgentLocalReverseTools::class.java.classLoader
+            )
         }
         return Binding.external(host.context, dex, session).also { activeExternalBinding = it }
     }

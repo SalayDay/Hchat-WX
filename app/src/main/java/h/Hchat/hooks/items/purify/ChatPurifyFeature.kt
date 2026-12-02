@@ -1,35 +1,34 @@
 package h.Hchat.hooks.items.purify
 
+import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import io.github.libxposed.api.XposedInterface
-import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.event.Events
+import h.Hchat.hooks.api.core.WeChatApis
+import h.Hchat.hooks.api.message.ChatAdapterBindLocator
+import h.Hchat.hooks.api.message.ChatAdapterBinding
+import h.Hchat.hooks.api.message.LocalNoticeProtection
+import h.Hchat.hooks.api.message.LocalNoticeProtectionStore
+import h.Hchat.hooks.api.message.NativeSystemMessageAccess
 import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
-import h.Hchat.hooks.api.message.ChatAdapterBindLocator
-import h.Hchat.hooks.api.message.ChatAdapterBinding
-import h.Hchat.hooks.api.message.LocalNoticeProtectionStore
-import h.Hchat.hooks.api.message.NativeSystemMessageAccess
-import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.core.HookRegistry
+import h.Hchat.utils.HLog
 import h.Hchat.utils.KavaReflector
-import org.luckypray.dexkit.query.FindMethod
-import org.luckypray.dexkit.query.enums.StringMatchType
-import org.luckypray.dexkit.query.matchers.MethodMatcher
+import h.Hchat.utils.SlowPathLog
+import io.github.libxposed.api.XposedInterface
+import java.lang.reflect.Field
 import java.lang.reflect.Method
-import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.WeakHashMap
 
 /**
- * 界面净化：隐藏列表分割线、隐藏聊天里的系统灰字提示。
- *
- * 两项都只做「识别明确的目标就处理、识别不到就完全不动」：
- * - 分割线：只在首页会话列表上跳过类名含 Divider/Separator 的 ItemDecoration；
- * - 系统提示：按原生消息字段识别 type=10000；保留精确登记的防撤回及原生红包领取提示。
+ * 界面净化：隐藏首页会话行内的分割线，以及聊天里 type=10000 的系统灰字。
+ * 保留精确登记的防撤回及原生红包领取提示，未识别的目标不处理。
  */
 class ChatPurifyFeature : BaseFeature() {
     private var runtime: ChatPurifyRuntime? = null
@@ -38,12 +37,16 @@ class ChatPurifyFeature : BaseFeature() {
 
     override fun name(): String = "界面净化"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(ChatPurifySettingsProvider())
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(ChatPurifySettingsProvider())
+
+    override fun isEnabled(context: FeatureContext): Boolean {
+        val prefs = context.configStore().getFeaturePrefs(ID)
+        return prefs.getBoolean(KEY_HIDE_DIVIDER, DEFAULT_HIDE_DIVIDER) ||
+            prefs.getBoolean(KEY_HIDE_SYSTEM_TIP, DEFAULT_HIDE_SYSTEM_TIP)
     }
 
     override fun onFeatureInstall(context: FeatureContext) {
-        // 安装结果一律走 boot 缓冲：功能在启动期安装，而日志采集通常是之后才打开。
+        // 安装结果走 boot 缓冲，日志采集可以在安装之后开启。
         runtime = ChatPurifyRuntime(context) { message, throwable ->
             if (throwable == null) logBoot(message) else logError(message, throwable)
         }
@@ -57,11 +60,17 @@ class ChatPurifyFeature : BaseFeature() {
     }
 
     private fun scheduleInstall() {
-        DexInstallScheduler.schedule(ID, name()) { runtime?.install() == true }
-    }
-
-    private fun logFeatureError(message: String, throwable: Throwable?) {
-        logError(message, throwable)
+        val active = runtime ?: return
+        if (active.installDivider) {
+            DexInstallScheduler.schedule("$ID:$KEY_HIDE_DIVIDER", "${name()} · 分割线") {
+                active.installDividerHook()
+            }
+        }
+        if (active.installSystemTip) {
+            DexInstallScheduler.schedule("$ID:$KEY_HIDE_SYSTEM_TIP", "${name()} · 系统灰字") {
+                active.installSystemTipHook()
+            }
+        }
     }
 
     companion object {
@@ -81,63 +90,40 @@ private class ChatPurifyRuntime(
     private val logger: (String, Throwable?) -> Unit
 ) {
     private val prefs = context.configStore().getFeaturePrefs(ChatPurifyFeature.ID)
-    private val cachePrefs = DexMethodCache.prefs(context.hostContext(), "Hchat_chat_purify_cache")
-    private var installed = false
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private val protectedNotices = LocalNoticeProtectionStore.get(context.hostContext())
+    val installDivider = prefs.getBoolean(ChatPurifyFeature.KEY_HIDE_DIVIDER, ChatPurifyFeature.DEFAULT_HIDE_DIVIDER)
+    val installSystemTip = prefs.getBoolean(ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP, ChatPurifyFeature.DEFAULT_HIDE_SYSTEM_TIP)
+    @Volatile private var hideDivider = installDivider
+    @Volatile private var hideSystemTip = installSystemTip
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val hiddenItems = OwnedVisibilityState<View>({ it.visibility }, { item, state -> item.visibility = state })
     private val hiddenDividers = OwnedVisibilityState<View>({ it.visibility }, { item, state -> item.visibility = state })
     private val knownDividers = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
-    private val dividerLayoutId by lazy {
-        context.hostContext().resources.getIdentifier(DIVIDER_ROW_LAYOUT, "layout", WECHAT_PACKAGE)
-    }
-    private val dividerViewId by lazy {
-        context.hostContext().resources.getIdentifier(DIVIDER_VIEW_ID, "id", WECHAT_PACKAGE)
-    }
-    private val settingsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        when (key) {
-            ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP -> if (!enabled(
-                ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP,
-                ChatPurifyFeature.DEFAULT_HIDE_SYSTEM_TIP
-            )) mainHandler.post { hiddenItems.restoreAll() }
-            ChatPurifyFeature.KEY_HIDE_DIVIDER -> mainHandler.post {
-                if (enabled(ChatPurifyFeature.KEY_HIDE_DIVIDER, ChatPurifyFeature.DEFAULT_HIDE_DIVIDER)) {
-                    hideKnownDividers()
-                } else {
-                    hiddenDividers.restoreAll()
-                }
+    private val diagnostics = Collections.synchronizedSet(HashSet<String>())
+
+    /** 同一轮两参/三参绑定只在最外层读写可见性。 */
+    private val binding = ThreadLocal<Boolean>()
+
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (installSystemTip && (key == null || key == ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP)) {
+            hideSystemTip = prefs.getBoolean(ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP, ChatPurifyFeature.DEFAULT_HIDE_SYSTEM_TIP)
+            if (!hideSystemTip) mainHandler.post { if (!hideSystemTip) hiddenItems.restoreAll() }
+        }
+        if (installDivider && (key == null || key == ChatPurifyFeature.KEY_HIDE_DIVIDER)) {
+            hideDivider = prefs.getBoolean(ChatPurifyFeature.KEY_HIDE_DIVIDER, ChatPurifyFeature.DEFAULT_HIDE_DIVIDER)
+            mainHandler.post {
+                if (hideDivider) hideKnownDividers() else hiddenDividers.restoreAll()
             }
         }
     }
+
     init { prefs.registerOnSharedPreferenceChangeListener(settingsListener) }
 
-    /** 诊断结果各记一次，便于从日志定位卡点。 */
-    private val diagnostics = Collections.synchronizedSet(HashSet<String>())
-
-    /** 同一轮绑定里两参/三参层层回调的深度，只在最外层处理一次。 */
-    private val bindDepth = ThreadLocal<Int>()
-
-    /** holder 类 → itemView 字段；扫过一次就不再扫。 */
-    private val itemViewFields = java.util.concurrent.ConcurrentHashMap<Class<*>, Any>()
-
-    /** holder 类 → 消息字段（或 NONE_FIELD 表示没有）。 */
-    private val messageFields = java.util.concurrent.ConcurrentHashMap<Class<*>, Any>()
-
-    fun install(): Boolean {
-        if (installed) return true
-        // 安装任务在 DexInstallScheduler 后台执行；绑定只读 cachedSelfWxId，不触发数据库查询。
-        if (protectedNotices.hasEntries()) WeChatApis.account()?.selfWxId()
-        val dividerHooked = installDividerHook()
-        val tipHooked = installSystemTipHook()
-        installed = dividerHooked || tipHooked
-        if (!installed) logger("界面净化：两项都未安装成功", null)
-        return installed
-    }
-
     fun destroy() {
-        installed = false
         prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+        hideDivider = false
+        hideSystemTip = false
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             hiddenItems.restoreAll()
             hiddenDividers.restoreAll()
         } else mainHandler.post {
@@ -145,39 +131,13 @@ private class ChatPurifyRuntime(
             hiddenDividers.restoreAll()
         }
         knownDividers.clear()
-        itemViewFields.clear()
-        messageFields.clear()
     }
 
-    // ------------------------------------------------------------ 隐藏分割线
-
-    private fun installDividerHook(): Boolean {
-        // 8.0.80 的真实首页分割线不是 ItemDecoration，而是 layout/e54 行布局里的 id/d0v 普通 View。
-        // 先 Hook 指定行布局 inflate，精准处理这条 View；保留旧 ItemDecoration 入口作为可验证的附加路径。
-        val rowInflateHooked = installDividerRowInflateHook()
-        val recyclerClass = KavaReflector.loadClass(
-            "androidx.recyclerview.widget.RecyclerView",
-            context.hostClassLoader()
-        ) ?: return rowInflateHooked
-        val candidates = KavaReflector.declaredMethods(recyclerClass).filter { candidate ->
-            candidate.returnType == Void.TYPE && !Modifier.isStatic(candidate.modifiers) &&
-                candidate.parameterTypes.size == 1 && !candidate.parameterTypes[0].isPrimitive
-        }
-        var hooked = 0
-        for (method in candidates) {
-            runCatching {
-                HookRegistry.get().hook(method, DividerDecorationHooker(this))
-                hooked++
-            }.onFailure { logger("界面净化：分割线候选 Hook 失败 ${method.name}", it) }
-        }
-        if (rowInflateHooked) logger("界面净化：首页行内分割线 inflate Hook 已挂载（layout/e54 → id/d0v）", null)
-        if (hooked > 0) logger("界面净化：RecyclerView 分割线装饰候选已挂载 ×$hooked", null)
-        return rowInflateHooked || hooked > 0
-    }
-
-    private fun installDividerRowInflateHook(): Boolean {
-        val layoutId = dividerLayoutId
-        val dividerId = dividerViewId
+    fun installDividerHook(): Boolean {
+        // 8.0.80：首页分割线是 layout/e54 中 id/d0v 的普通 View。
+        val resources = context.hostContext().resources
+        val layoutId = resources.getIdentifier(DIVIDER_ROW_LAYOUT, "layout", WECHAT_PACKAGE)
+        val dividerId = resources.getIdentifier(DIVIDER_VIEW_ID, "id", WECHAT_PACKAGE)
         if (layoutId == 0 || dividerId == 0) {
             logger("界面净化：找不到首页行布局/分割线资源名（layout/e54 或 id/d0v）", null)
             return false
@@ -194,6 +154,7 @@ private class ChatPurifyRuntime(
         }
         return runCatching {
             HookRegistry.get().hook(method, DividerRowInflateHooker(this, layoutId, dividerId))
+            logger("界面净化：首页行内分割线 inflate Hook 已挂载（layout/e54 → id/d0v）", null)
             true
         }.onFailure { logger("界面净化：首页行分割线 inflate Hook 安装失败", it) }
             .getOrDefault(false)
@@ -205,7 +166,7 @@ private class ChatPurifyRuntime(
         private val targetDividerId: Int
     ) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
-            val layoutId = (chain.args.getOrNull(0) as? Number)?.toInt()
+            val layoutId = chain.args.getOrNull(0) as? Int
             val result = chain.proceed()
             if (layoutId == targetLayoutId) {
                 (result as? View)?.let { runtime.onHomeConversationRowInflated(it, targetDividerId) }
@@ -217,9 +178,9 @@ private class ChatPurifyRuntime(
     private fun onHomeConversationRowInflated(root: View, dividerId: Int) {
         val divider = runCatching { root.findViewById<View>(dividerId) }.getOrNull() ?: return
         knownDividers[divider] = true
-        if (enabled(ChatPurifyFeature.KEY_HIDE_DIVIDER, ChatPurifyFeature.DEFAULT_HIDE_DIVIDER)) {
+        if (hideDivider) {
             hiddenDividers.hide(divider)
-            diag("row-divider", "界面净化：已隐藏首页行内分割线（首次）")
+            if (diagnosing()) recordHit("row-divider", "界面净化：已隐藏首页行内分割线（首次）")
         }
     }
 
@@ -228,189 +189,173 @@ private class ChatPurifyRuntime(
         snapshot.forEach(hiddenDividers::hide)
     }
 
-    /** 每种结果只记一次，避免刷屏。 */
-    private fun diag(key: String, message: String) {
-        if (diagnostics.add(key)) logger(message, null)
-    }
-    // -------------------------------------------------------------- 系统灰字
-
-    private fun installSystemTipHook(): Boolean {
-        // 真正执行的是继承链上最派生的 onBindViewHolder（含 payload 三参），
-        // 定位器返回链上全部重载，运行时再按适配器实例过滤。
-        val binding = ChatAdapterBindLocator.locate(context, logger)
-        if (binding == null) {
+    fun installSystemTipHook(): Boolean {
+        val chatBinding = ChatAdapterBindLocator.locate(context, logger)
+        if (chatBinding == null) {
             logger("界面净化：未定位到聊天绑定方法", null)
             return false
         }
+        val adapterMessage = resolveAdapterMessage(chatBinding.adapterClass)
+        val hooks = chatBinding.methods.mapNotNull { method ->
+            val holderClass = method.parameterTypes[0]
+            val itemView = KavaReflector.findFieldRecursive(holderClass, "itemView")?.takeIf {
+                it.type == View::class.java && !KavaReflector.isStatic(it)
+            } ?: return@mapNotNull null
+            val messageField = resolveHolderMessage(holderClass)
+            if (messageField == null && adapterMessage == null) return@mapNotNull null
+            method to SystemTipAccess(itemView, messageField, adapterMessage)
+        }
+        if (hooks.isEmpty()) {
+            logger("界面净化：未找到可验证的聊天行和原生消息访问入口", null)
+            return false
+        }
+
+        // 安装在 DexInstallScheduler 后台运行。绑定只读内存登记和已缓存的账号。
+        val protectedNotices = LocalNoticeProtectionStore.get(context.hostContext())
+        if (protectedNotices.hasEntries()) WeChatApis.account()?.selfWxId()
         var hooked = 0
-        binding.methods.forEach { method ->
+        for ((method, access) in hooks) {
             runCatching {
-                HookRegistry.get().hook(method, SystemTipBindHooker(this, binding))
+                HookRegistry.get().hook(method, SystemTipBindHooker(this, chatBinding, access, protectedNotices))
                 hooked++
             }.onFailure {
                 logger("界面净化：系统提示 Hook 安装失败 ${method.toGenericString()}", it)
             }
         }
-        if (hooked == 0) {
-            logger("界面净化：系统提示 Hook 安装失败", null)
-            return false
-        }
-        logger(
-            "界面净化：系统提示 Hook 已挂载 ×$hooked " +
-                "(${binding.methods.joinToString("、") { "${it.declaringClass.simpleName}#${it.name}(${it.parameterCount})" }})" +
-                "，适配器 ${binding.adapterClass.simpleName}" +
-                "，开关 ${if (enabled(ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP, ChatPurifyFeature.DEFAULT_HIDE_SYSTEM_TIP)) "开" else "关"}",
-            null
-        )
-        return true
-    }
-
-    private class DividerDecorationHooker(private val runtime: ChatPurifyRuntime) : XposedInterface.Hooker {
-        override fun intercept(chain: XposedInterface.Chain): Any? {
-            if (!runtime.enabled(
-                    ChatPurifyFeature.KEY_HIDE_DIVIDER,
-                    ChatPurifyFeature.DEFAULT_HIDE_DIVIDER
-                )
-            ) return chain.proceed()
-            val recycler = chain.thisObject as? View ?: return chain.proceed()
-            if (!recycler.javaClass.name.contains("conversation", ignoreCase = true)) return chain.proceed()
-            val decoration = chain.args.getOrNull(0) ?: return chain.proceed()
-            val name = decoration.javaClass.name
-            if (name.contains("Divider", ignoreCase = true) ||
-                name.contains("Separator", ignoreCase = true) ||
-                name.contains("ItemOffset", ignoreCase = true)
-            ) {
-                runtime.diag("divider", "界面净化：已拦下分割线装饰 $name")
-                return null
-            }
-            return chain.proceed()
-        }
+        if (hooked > 0) logger("界面净化：系统提示 Hook 已挂载 ×$hooked（${chatBinding.adapterClass.simpleName}）", null)
+        return hooked > 0
     }
 
     private class SystemTipBindHooker(
         private val runtime: ChatPurifyRuntime,
-        private val binding: ChatAdapterBinding
+        private val binding: ChatAdapterBinding,
+        private val access: SystemTipAccess,
+        private val protectedNotices: LocalNoticeProtection
     ) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
-            if (!binding.matches(chain.thisObject)) return chain.proceed()
-            // 开关关闭时也需要恢复本功能之前隐藏的复用行，不能直接放行留下 GONE。
-            val outermost = runtime.enterBind()
+            val adapter = chain.thisObject ?: return chain.proceed()
+            if (!binding.matches(adapter) || runtime.binding.get() == true) return chain.proceed()
+            val holder = chain.args.getOrNull(0) ?: return chain.proceed()
+            val view = KavaReflector.readField(access.itemView, holder) as? View ?: return chain.proceed()
+            runtime.binding.set(true)
             try {
-                if (outermost) {
-                    chain.args.firstOrNull()?.let { runtime.holderItemView(it) }
-                        ?.let { runtime.hiddenItems.restore(it) }
-                }
+                // 必须在原生绑定前还原旧行，原生仍可决定新行的可见性。
+                runtime.hiddenItems.restore(view)
                 val result = chain.proceed()
-                if (outermost && runtime.enabled(ChatPurifyFeature.KEY_HIDE_SYSTEM_TIP,
-                        ChatPurifyFeature.DEFAULT_HIDE_SYSTEM_TIP)) runtime.applySystemTip(chain)
+                if (runtime.hideSystemTip) {
+                    val position = chain.args.getOrNull(1) as? Int ?: return result
+                    runtime.applySystemTip(access, protectedNotices, holder, adapter, position, view)
+                }
                 return result
             } finally {
-                runtime.exitBind()
+                runtime.binding.remove()
             }
         }
     }
 
-    /** 判断 holder 是不是系统提示消息，是则隐藏；只改 visibility，靠复用时恢复。 */
-    private fun applySystemTip(chain: XposedInterface.Chain) {
-        val started = h.Hchat.utils.SlowPathLog.now()
-        val holder = chain.args.getOrNull(0) ?: return
-        val view = holderItemView(holder) ?: return
-        val message = holderMessage(holder, chain.thisObject, chain.args) ?: return
-        val snapshot = NativeSystemMessageAccess.snapshot(message) ?: return
+    private fun applySystemTip(
+        access: SystemTipAccess,
+        protectedNotices: LocalNoticeProtection,
+        holder: Any,
+        adapter: Any,
+        position: Int,
+        view: View
+    ) {
+        val diagnosticsEnabled = diagnosing()
+        val started = if (diagnosticsEnabled) SlowPathLog.now() else 0L
+        val snapshot = access.message(holder, adapter, position)?.let(NativeSystemMessageAccess::snapshot) ?: return
         if (snapshot.type == ChatPurifyFeature.MESSAGE_TYPE_SYSTEM) {
-            val account = if (protectedNotices.hasEntries()) WeChatApis.account()?.cachedSelfWxId().orEmpty() else ""
-            if (protectedNotices.preserve(account, snapshot.talker, snapshot.createTime,
-                    snapshot.content, snapshot.localId, snapshot.serverId)) {
-                diag("protected-notice", "界面净化：已保留登记来源的防撤回或红包领取提示")
+            if (preserveNotice(protectedNotices, snapshot)) {
+                if (diagnosticsEnabled) recordHit("protected-notice", "界面净化：已保留本地系统提示")
             } else {
                 hiddenItems.hide(view)
-                diag("tip-hit", "界面净化：已命中并隐藏普通系统提示消息（首次）")
+                if (diagnosticsEnabled) recordHit("tip-hit", "界面净化：已命中并隐藏普通系统提示消息（首次）")
             }
         }
-        h.Hchat.utils.SlowPathLog.report(
-            "purify.bind",
-            h.Hchat.utils.SlowPathLog.elapsedSince(started),
-            SLOW_BIND_MS,
-            "界面净化绑定处理",
-            holder.javaClass.simpleName
+        if (diagnosticsEnabled) {
+            val elapsed = SlowPathLog.elapsedSince(started)
+            if (elapsed >= SLOW_BIND_MS) {
+                SlowPathLog.report("purify.bind", elapsed, SLOW_BIND_MS, "界面净化绑定处理", holder.javaClass.simpleName)
+            }
+        }
+    }
+
+    private fun preserveNotice(protectedNotices: LocalNoticeProtection, snapshot: NativeSystemMessageAccess.Snapshot): Boolean {
+        if (snapshot.serverId != 0L || !protectedNotices.hasEntries()) return false
+        val account = WeChatApis.account()?.cachedSelfWxId().orEmpty()
+        // 账号暂不可用时保留可能受保护的本地提示，绑定线程不查询账号。
+        if (account.isBlank()) return true
+        return protectedNotices.preserve(
+            account, snapshot.talker, snapshot.createTime, snapshot.content, snapshot.localId, snapshot.serverId
         )
     }
 
-    private fun enterBind(): Boolean {
-        val depth = bindDepth.get() ?: 0
-        bindDepth.set(depth + 1)
-        return depth == 0
-    }
-
-    private fun exitBind() {
-        val depth = (bindDepth.get() ?: 1) - 1
-        if (depth <= 0) bindDepth.remove() else bindDepth.set(depth)
-    }
-
-    /** 结果按 holder 类缓存：绑定是热路径，不能每次都遍历整条字段表。 */
-    private fun holderItemView(holder: Any): View? {
-        val field = itemViewField(holder.javaClass) ?: return null
-        return KavaReflector.readField(field, holder) as? View
-    }
-
-    private fun itemViewField(holderClass: Class<*>): java.lang.reflect.Field? {
-        itemViewFields[holderClass]?.let { return it as? java.lang.reflect.Field }
-        var found: java.lang.reflect.Field? = null
+    private fun resolveHolderMessage(holderClass: Class<*>): Field? {
         var current: Class<*>? = holderClass
         while (current != null && current != Any::class.java) {
-            found = KavaReflector.declaredFields(current).firstOrNull { it.type == View::class.java }
-            if (found != null) break
+            val candidates = KavaReflector.declaredFields(current).filter {
+                !KavaReflector.isStatic(it) && isNativeMessageType(it.type)
+            }
+            if (candidates.isNotEmpty()) return candidates.singleOrNull()
             current = current.superclass
         }
-        itemViewFields[holderClass] = found ?: NONE_FIELD
-        return found
+        return null
     }
 
-    /**
-     * 从 holder 上读它当前绑定的消息对象。
-     *
-     * 只接受具备微信原生消息持久化字段形状的对象；不把任意带 getType 的 holder 字段当消息。
-     * 命中的字段按 holder 类缓存；取不到时用已核实的 adapter.getItem(position) 内存回退。
-     */
-    private fun holderMessage(holder: Any, owner: Any?, args: List<Any?>): Any? {
-        val cached = messageFields[holder.javaClass]
-        if (cached != null && cached !== NONE_FIELD) {
-            (KavaReflector.readField(cached as java.lang.reflect.Field, holder))
-                ?.takeIf { NativeSystemMessageAccess.isMessageClass(it.javaClass) }
-                ?.let { return it }
-        } else if (cached == null) {
-            var current: Class<*>? = holder.javaClass
-            while (current != null && current != Any::class.java) {
-                for (field in KavaReflector.declaredFields(current)) {
-                    if (field.type.isPrimitive || field.type == String::class.java) continue
-                    val value = KavaReflector.readField(field, holder) ?: continue
-                    if (NativeSystemMessageAccess.isMessageClass(value.javaClass)) {
-                        messageFields[holder.javaClass] = field
-                        return value
-                    }
-                }
-                current = current.superclass
+    private fun resolveAdapterMessage(adapterClass: Class<*>): AdapterMessage? {
+        val getItem = KavaReflector.findMethodRecursive(adapterClass, "getItem", Integer.TYPE)?.takeIf {
+            KavaReflector.isPublic(it) && !KavaReflector.isAbstract(it) && !KavaReflector.isStatic(it)
+        } ?: return null
+        if (isNativeMessageType(getItem.returnType)) return AdapterMessage(getItem, getItem.returnType)
+        if (!getItem.isBridge || getItem.returnType != Any::class.java || getItem.declaringClass.name != CHAT_ADAPTER) return null
+
+        // 两个已核实的 bridge 目标都从 MvvmList 的内存列表返回当前消息。
+        val messageType = verifiedMessageType(adapterClass, "W0", "com.tencent.mm.storage.f9")
+            ?: verifiedMessageType(adapterClass, "J0", "com.tencent.mm.storage.e9")
+            ?: return null
+        return AdapterMessage(getItem, messageType)
+    }
+
+    private fun verifiedMessageType(adapterClass: Class<*>, name: String, returnType: String): Class<*>? {
+        val method = KavaReflector.findDeclaredMethod(adapterClass, name, Integer.TYPE)?.takeIf {
+            KavaReflector.isPublic(it) && !KavaReflector.isAbstract(it) && !KavaReflector.isStatic(it)
+        } ?: return null
+        return method.returnType.takeIf { it.name == returnType && isNativeMessageType(it) }
+    }
+
+    /** 在安装线程校验并填充 NativeSystemMessageAccess 的字段缓存。 */
+    private fun isNativeMessageType(type: Class<*>): Boolean =
+        type.name.startsWith("com.tencent.mm.storage.") && NativeSystemMessageAccess.isMessageClass(type)
+
+    private class AdapterMessage(val method: Method, val messageType: Class<*>)
+
+    private class SystemTipAccess(
+        val itemView: Field,
+        private val holderMessage: Field?,
+        private val adapterMessage: AdapterMessage?
+    ) {
+        fun message(holder: Any, adapter: Any, position: Int): Any? {
+            // 只把已预热的精确消息类型交给 snapshot，避免绑定时查找字段。
+            holderMessage?.let { field ->
+                KavaReflector.readField(field, holder)?.takeIf { it.javaClass == field.type }?.let { return it }
             }
-            // 该类没有消息字段（例如系统提示 holder），记下来避免下次再扫。
-            messageFields[holder.javaClass] = NONE_FIELD
-        }
-        val position = (args.getOrNull(1) as? Number)?.toInt() ?: return null
-        // 8.0.80 的 getItem(int) 是 bridge，直接从适配器内存列表返回当前原生消息。
-        return KavaReflector.invokeMethod(owner, "getItem", position)?.takeIf {
-            NativeSystemMessageAccess.isMessageClass(it.javaClass)
+            val source = adapterMessage ?: return null
+            if (position < 0 || !source.method.declaringClass.isInstance(adapter)) return null
+            return KavaReflector.invoke(source.method, adapter, position)?.takeIf { it.javaClass == source.messageType }
         }
     }
 
-    private fun enabled(key: String, default: Boolean): Boolean = prefs.getBoolean(key, default)
+    private fun diagnosing(): Boolean = HLog.isCaptureEnabled() || HLog.isStackTraceEnabled()
+
+    private fun recordHit(key: String, message: String) {
+        if (diagnostics.add(key)) HLog.e(message)
+    }
 
     private companion object {
-        const val CACHE_KEY = "chat" + "_purify" + "_v3"
         const val WECHAT_PACKAGE = "com.tencent.mm"
+        const val CHAT_ADAPTER = "com.tencent.mm.ui.chatting.adapter.k"
         const val DIVIDER_ROW_LAYOUT = "e54"
         const val DIVIDER_VIEW_ID = "d0v"
-        /** 字段扫描的负结果哨兵：ConcurrentHashMap 不能存 null。 */
-        val NONE_FIELD = Any()
-        /** 单次绑定处理超过这个耗时就记一条慢路径日志。 */
         const val SLOW_BIND_MS = 8L
     }
 }

@@ -70,6 +70,12 @@ object FloatingShortcutSettings {
     const val DEFAULT_LABEL_TEXT_SIZE = 14
     const val DEFAULT_LABEL_COLOR = ""
 
+    internal fun readEnabled(context: Context): Boolean {
+        val prefs = HchatStorage.preferences(context, PREFS_NAME)
+        migrateLegacyAgentSettings(context, prefs)
+        return prefs.getBoolean(KEY_ENABLE, DEFAULT_ENABLE)
+    }
+
     fun loadItems(context: Context): List<FloatingShortcutItem> {
         val preferences = HchatStorage.preferences(context, PREFS_NAME)
         migrateLegacyAgentSettings(context, preferences)

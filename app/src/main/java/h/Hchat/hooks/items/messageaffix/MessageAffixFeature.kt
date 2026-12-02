@@ -18,9 +18,9 @@ class MessageAffixFeature : BaseFeature() {
 
     override fun name(): String = "发送文本格式"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MessageAffixSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MessageAffixSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         val prefs = MessageAffixSettings.preferences(context.hostContext())

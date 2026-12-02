@@ -22,11 +22,11 @@ class MomentsFakeInteractionFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈伪互动"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsFakeLikeSettingsProvider())
-        registerSettingsProvider(MomentsFakeCommentSettingsProvider())
-        registerSettingsProvider(MomentsFakeForwardSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsFakeLikeSettingsProvider(),
+        MomentsFakeCommentSettingsProvider(),
+        MomentsFakeForwardSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         val store = MomentsFakeInteractionStore(context.hostContext())

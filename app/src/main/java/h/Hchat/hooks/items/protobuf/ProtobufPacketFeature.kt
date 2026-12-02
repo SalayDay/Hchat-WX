@@ -11,9 +11,9 @@ class ProtobufPacketFeature : BaseFeature() {
 
     override fun name(): String = "Protobuf"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(ProtobufPacketSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        ProtobufPacketSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         scheduleInstall(context)

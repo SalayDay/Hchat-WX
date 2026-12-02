@@ -9,9 +9,9 @@ class LinkParseFeature : BaseFeature() {
     private var runtime: LinkParseRuntime? = null
     override fun featureId() = ID
     override fun name() = "链接解析"
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(LinkParseSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        LinkParseSettingsProvider()
+    )
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = LinkParseRuntime(context).also { it.install { subscription -> trackSubscription(subscription) } }
     }

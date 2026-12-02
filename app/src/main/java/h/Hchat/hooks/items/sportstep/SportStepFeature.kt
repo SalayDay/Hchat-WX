@@ -31,16 +31,14 @@ class SportStepFeature : BaseFeature() {
 
     override fun name(): String = "微信运动步数"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(
-            object : SimpleFeatureSettingsProvider(
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        object : SimpleFeatureSettingsProvider(
                 ID,
                 name(),
                 "每天自动上报自定义步数到微信运动排行榜",
                 FeatureSettingsProvider.CATEGORY_ENTERTAINMENT
             ) {}
-        )
-    }
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = SportStepRuntime(context, ::logError)

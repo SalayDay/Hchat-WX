@@ -68,12 +68,15 @@ class HchatExtraFeature : BaseFeature() {
 
     override fun name(): String = "分支扩展功能"
 
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MessageDetailsSettingsProvider(),
+        GroupMemberHistorySettingsProvider(),
+        RedPacketDetailsSettingsProvider(),
+        SkipWebRiskSettingsProvider()
+    )
+
     override fun onFeatureInit(context: FeatureContext) {
         HchatExtraSettings.migrateLegacyPreferences(context.hostContext())
-        registerSettingsProvider(MessageDetailsSettingsProvider())
-        registerSettingsProvider(GroupMemberHistorySettingsProvider())
-        registerSettingsProvider(RedPacketDetailsSettingsProvider())
-        registerSettingsProvider(SkipWebRiskSettingsProvider())
     }
 
     override fun onFeatureInstall(context: FeatureContext) {

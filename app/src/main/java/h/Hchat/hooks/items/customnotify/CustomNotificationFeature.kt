@@ -11,9 +11,9 @@ class CustomNotificationFeature : BaseFeature() {
 
     override fun name(): String = "自定义通知"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(CustomNotificationSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        CustomNotificationSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         CustomNotificationRuntime.install(context)

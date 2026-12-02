@@ -9,4 +9,11 @@
     <item name="hchat_fake_wallet_balance_target" type="id" />
     <item name="hchat_sns_anti_recall_label" type="id" />
     <item name="hchat_settings_page_host" type="id" />
+    <item name="hchat_chat_animation_start" type="id" />
+    <item name="hchat_chat_animation_last" type="id" />
+    <item name="hchat_chat_animation_recycler" type="id" />
+    <item name="hchat_home_card_applied" type="id" />
+    <item name="hchat_home_card_drawable" type="id" />
+    <item name="hchat_home_card_original" type="id" />
+    <item name="hchat_secret_friend_row" type="id" />
 </resources>

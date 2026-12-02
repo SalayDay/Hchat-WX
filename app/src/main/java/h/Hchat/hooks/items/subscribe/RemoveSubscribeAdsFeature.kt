@@ -105,16 +105,15 @@ class RemoveSubscribeAdsFeature : BaseFeature() {
 
     override fun name() = "去除公众号信息流广告"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(
-            object : SimpleFeatureSettingsProvider(
-                ID,
-                name(),
-                "拦截公众号 feeds 广告的拉取参数与下发事件，广告卡不再产生",
-                FeatureSettingsProvider.CATEGORY_PRACTICAL
-            ) {}
-        )
-    }
+    override fun isEnabled(context: FeatureContext): Boolean = isEnabled(context.hostContext())
+
+    override fun settingsProviders(): List<FeatureSettingsProvider> = listOf(
+        object : SimpleFeatureSettingsProvider(
+            ID, name(), "拦截公众号 feeds 广告的拉取参数与下发事件，广告卡不再产生",
+            FeatureSettingsProvider.CATEGORY_PRACTICAL
+        ) {}
+    )
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         install(context.hostContext(), context.hostClassLoader())

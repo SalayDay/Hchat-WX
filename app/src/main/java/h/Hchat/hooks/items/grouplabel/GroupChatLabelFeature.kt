@@ -8,9 +8,9 @@ class GroupChatLabelFeature : BaseFeature() {
 
     override fun name(): String = "群聊标签"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(GroupChatLabelSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        GroupChatLabelSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) = Unit
 

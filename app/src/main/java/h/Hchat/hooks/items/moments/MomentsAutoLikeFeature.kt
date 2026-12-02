@@ -30,9 +30,9 @@ class MomentsAutoLikeFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈自动点赞"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsAutoLikeSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsAutoLikeSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = MomentsAutoLikeRuntime(context, ::logError).also { it.start() }

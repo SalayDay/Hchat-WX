@@ -33,9 +33,9 @@ class EditMessageFeature : BaseFeature() {
 
     override fun name(): String = "修改聊天记录"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(EditMessageSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        EditMessageSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = EditMessageHooker(context, ::logFeatureError)

@@ -11,9 +11,10 @@ class FloatingShortcutFeature : BaseFeature() {
 
     override fun name(): String = "悬浮快捷菜单"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(FloatingShortcutSettingsProvider())
-    }
+    override fun isEnabled(context: FeatureContext): Boolean = FloatingShortcutSettings.readEnabled(context.hostContext())
+
+    override fun settingsProviders(): List<FeatureSettingsProvider> = listOf(FloatingShortcutSettingsProvider())
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         FloatingShortcutRuntime.install(context.hostContext())

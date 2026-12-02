@@ -95,6 +95,31 @@ public final class WeChatDatabaseListenerApi {
     private volatile int hookedMethodCount;
     private volatile Class<?> hookedWrapperClass;
 
+    /**
+     * 变更派发队列：固定容量，内存有上界。
+     *
+     * 每条 DatabaseChange 只持表名 / where / 快照后的 ContentValues
+     * （DatabaseChange 构造器里已经深拷贝）。
+     */
+    private static final int DISPATCH_CAPACITY = 512;
+    /** 派发指标日志的最小间隔，避免日志本身成为负担。 */
+    private static final long METRICS_LOG_INTERVAL_MS = 5_000L;
+    /** 消费线程上每多少条事件才检查一次指标时钟。 */
+    private static final int METRICS_TICK_EVENTS = 64;
+
+    private final java.util.concurrent.ArrayBlockingQueue<DatabaseChange> dispatchQueue =
+            new java.util.concurrent.ArrayBlockingQueue<>(DISPATCH_CAPACITY);
+    private final Object dispatchStartLock = new Object();
+    private final java.util.concurrent.atomic.AtomicLong deliveredCount =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong droppedCount =
+            new java.util.concurrent.atomic.AtomicLong();
+    private volatile boolean dispatchRunning;
+    private volatile long lastMetricsLogAt;
+    private volatile long lastLoggedDropped;
+    /** 消费线程上的计数器：每 64 条才查一次时钟，避免每个事件一次系统调用。 */
+    private int deliveredSinceMetrics;
+
     public WeChatDatabaseListenerApi(DexFinder dexFinder, Logger logger) {
         this(dexFinder, null, logger);
     }
@@ -485,6 +510,9 @@ public final class WeChatDatabaseListenerApi {
 
     private void dispatchIfSuccessful(String operation, Method method, Object[] args, Object result) {
         if (listeners.isEmpty() || args == null) return;
+        // 不按表名过滤：除了 message，还有 rconversation / rcontact / chatroom
+        // 以及插件自定义表的观察者。表名判定只用于决定「是否需要同步 msgSource
+        // 归一化」，不能当成派发门禁。
         long resultValue = resultToLong(result);
         if (DatabaseChange.INSERT.equals(operation)) {
             if (resultValue < 0) return;
@@ -526,12 +554,58 @@ public final class WeChatDatabaseListenerApi {
         }
     }
 
+    /**
+     * 变更派发：有界队列 + 单消费者线程。
+     *
+     * 原实现用 {@code Executors.newSingleThreadExecutor()}，底层是**无界**
+     * LinkedBlockingQueue：批量同步 / 迁移时成千上万条
+     * DatabaseChange 会一起驻留；线程池关闭时还会退回在
+     * **微信写库线程**上同步跑监听，恰好违背了「不阻塞写库线程」
+     * 的初衷。
+     *
+     * 现在：
+     * - 队列固定 {@link #DISPATCH_CAPACITY} 条，内存有上界；
+     * - 满时**拒绝新到的事件**（丢弃的是调用方刚交上来的那一条），
+     *   已入队事件一律保留、严格 FIFO，不会乱序，也不会为了腾位置
+     *   把已接受的 INSERT 挤出去；
+     * - 任何情况下都不在写库线程上执行监听，拒绝退化为同步派发；
+     * - 丢弃计数由消费线程按 {@link #METRICS_LOG_INTERVAL_MS} 限频输出。
+     */
     private void dispatch(DatabaseChange change) {
-        if (listeners.isEmpty()) return;
-        // 变更回调原来直接在微信写库线程上同步跑：实测单次派发可占 34ms（insert l），
-        // 而写库线程被占住会连带拖慢消息落库与接收。改成单线程异步、保持顺序。
+        if (change == null || listeners.isEmpty()) return;
+        ensureDispatchThread();
+        // 满时只拒绝新事件：已入队事件不淘汰、不重排，因此消费者看到的
+        // 序列始终是生产者序列的前缀。计数交给消费线程限频打印。
+        if (!dispatchQueue.offer(change)) droppedCount.incrementAndGet();
+    }
+
+    private void ensureDispatchThread() {
+        if (dispatchRunning) return;
+        synchronized (dispatchStartLock) {
+            if (dispatchRunning) return;
+            dispatchRunning = true;
+            Thread thread = new Thread(this::dispatchLoop, "Hchat-DbDispatch");
+            thread.setDaemon(true);
+            try {
+                thread.start();
+            } catch (Throwable failure) {
+                dispatchRunning = false;
+                log("数据库派发线程启动失败: " + failure.getMessage());
+            }
+        }
+    }
+
+    private void dispatchLoop() {
         try {
-            DISPATCH_EXECUTOR.execute(() -> {
+            while (true) {
+                DatabaseChange change;
+                try {
+                    change = dispatchQueue.take();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                deliveredCount.incrementAndGet();
                 for (Listener listener : listeners) {
                     try {
                         listener.onDatabaseChanged(change);
@@ -539,26 +613,62 @@ public final class WeChatDatabaseListenerApi {
                         log("数据库变更监听回调失败: " + e.getMessage());
                     }
                 }
-            });
-        } catch (Throwable rejected) {
-            // 线程池已关闭（进程收尾）时退回同步派发，不丢变更。
-            for (Listener listener : listeners) {
-                try {
-                    listener.onDatabaseChanged(change);
-                } catch (Throwable e) {
-                    log("数据库变更监听回调失败: " + e.getMessage());
+                if (++deliveredSinceMetrics >= METRICS_TICK_EVENTS) {
+                    deliveredSinceMetrics = 0;
+                    maybeLogDispatchMetrics();
                 }
             }
+        } finally {
+            dispatchRunning = false;
         }
     }
 
-    /** 数据库变更派发线程：单线程保序，避免回调阻塞微信写库线程。 */
-    private static final java.util.concurrent.ExecutorService DISPATCH_EXECUTOR =
-            java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
-                Thread thread = new Thread(runnable, "Hchat-DbDispatch");
-                thread.setDaemon(true);
-                return thread;
-            });
+    /** 只在真正出现丢弃且超过限频窗口时才输出一行。 */
+    private void maybeLogDispatchMetrics() {
+        try {
+            logDispatchMetrics();
+        } catch (Throwable ignored) {
+            // 指标日志本身不能影响写库路径。
+        }
+    }
+
+    private void logDispatchMetrics() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastMetricsLogAt < METRICS_LOG_INTERVAL_MS) return;
+        lastMetricsLogAt = now;
+        long dropped = droppedCount.get();
+        if (dropped == lastLoggedDropped) return;
+        lastLoggedDropped = dropped;
+        log("数据库事件派发积压: 队列=" + dispatchQueue.size() + "/" + DISPATCH_CAPACITY
+                + " 已拒绝新事件=" + dropped
+                + " 已派发=" + deliveredCount.get()
+                + "（拒绝的是调用时新到的那一条，已入队事件不受影响）");
+    }
+
+    /** 派发队列的运行指标快照，供诊断页 / 脚本调用。 */
+    public static final class DispatchStats {
+        public final int queued;
+        public final int capacity;
+        public final long delivered;
+        public final long dropped;
+
+        DispatchStats(int queued, int capacity, long delivered, long dropped) {
+            this.queued = queued;
+            this.capacity = capacity;
+            this.delivered = delivered;
+            this.dropped = dropped;
+        }
+
+        /** 从未丢弃过事件。 */
+        public boolean healthy() {
+            return dropped == 0L;
+        }
+    }
+
+    public DispatchStats dispatchStats() {
+        return new DispatchStats(dispatchQueue.size(), DISPATCH_CAPACITY,
+                deliveredCount.get(), droppedCount.get());
+    }
 
     private long resultToLong(Object result) {
         return result instanceof Number ? ((Number) result).longValue() : 0;
@@ -627,6 +737,11 @@ public final class WeChatDatabaseListenerApi {
         return value instanceof String[] ? (String[]) value : null;
     }
 
+    /** 不拷贝列表，直接给 Hooker 判断是否有人监听。 */
+    boolean hasListeners() {
+        return !listeners.isEmpty();
+    }
+
     private void log(String message) {
         if (logger != null) logger.log("[WeChatDatabaseListenerApi] " + message);
     }
@@ -636,6 +751,9 @@ public final class WeChatDatabaseListenerApi {
         private DatabaseQueryHooker(WeChatDatabaseListenerApi owner) { this.owner = owner; }
         @Override
         public Object intercept(XposedInterface.Chain chain) throws Throwable {
+            // 没有查询拦截器时不拷贝参数、不做 SQL 拼接：这条 Hook 挂在每一次
+            // rawQuery 上，无条件 toArray + transformQuery 等于给所有查询附加一次数组分配。
+            if (owner.queryInterceptors.isEmpty()) return chain.proceed();
             Object[] args = chain.getArgs().toArray();
             boolean outermost = owner.enterQuery();
             try {
@@ -656,6 +774,20 @@ public final class WeChatDatabaseListenerApi {
         }
         @Override
         public Object intercept(XposedInterface.Chain chain) throws Throwable {
+            boolean observed = owner.hasListeners();
+            Object first;
+            try {
+                first = chain.getArg(0);
+            } catch (Throwable ignored) {
+                first = null;
+            }
+            // 只有确定「没人监听 + 首参是普通表名 + 不是消息表」时才零开销放行。
+            // 无法判定表名的签名走完整路径，保证 msgSource 归一化不会被跳过。
+            if (!observed && first instanceof String
+                    && !WeChatDatabaseListenerApi.looksLikeMessageTable((String) first)) {
+                return chain.proceed();
+            }
+
             Object[] args = chain.getArgs().toArray();
             Object result = null;
             boolean succeeded = false;
@@ -666,12 +798,14 @@ public final class WeChatDatabaseListenerApi {
                 succeeded = true;
                 return result;
             } finally {
-                long dispatchStarted = h.Hchat.utils.SlowPathLog.now();
                 boolean outermost = owner.leaveMutation();
-                if (succeeded && outermost) owner.dispatchIfSuccessful(operation, method, args, result);
-                h.Hchat.utils.SlowPathLog.report("db.mutation",
-                        h.Hchat.utils.SlowPathLog.elapsedSince(dispatchStarted),
-                        30L, "数据库变更派发", operation + " " + method.getName());
+                if (observed) {
+                    long dispatchStarted = h.Hchat.utils.SlowPathLog.now();
+                    if (succeeded && outermost) owner.dispatchIfSuccessful(operation, method, args, result);
+                    h.Hchat.utils.SlowPathLog.report("db.mutation",
+                            h.Hchat.utils.SlowPathLog.elapsedSince(dispatchStarted),
+                            30L, "数据库变更派发", operation + " " + method.getName());
+                }
             }
         }
     }

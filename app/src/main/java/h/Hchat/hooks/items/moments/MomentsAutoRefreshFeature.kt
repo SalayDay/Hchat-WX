@@ -17,9 +17,9 @@ class MomentsAutoRefreshFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈自动刷新"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsAutoRefreshSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsAutoRefreshSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = MomentsAutoRefreshRuntime(context, ::logError)

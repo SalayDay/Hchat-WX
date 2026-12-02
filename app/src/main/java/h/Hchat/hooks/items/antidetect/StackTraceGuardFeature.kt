@@ -53,6 +53,13 @@ class StackTraceGuardFeature : BaseFeature() {
     override fun featureId() = ID
     override fun name() = "隐藏模块调用栈"
 
+    override fun settingsProviders(): List<FeatureSettingsProvider> = listOf(
+        object : SimpleFeatureSettingsProvider(
+            ID, name(), "微信遍历调用栈探测 hook 痕迹时，自动摘掉 Xposed/LSPosed 与 Hchat 自身的栈帧。默认开启。",
+            FeatureSettingsProvider.CATEGORY_ENHANCE
+        ) {}
+    )
+
     /**
      * 每次抓取调用栈都会读一次开关。热路径上不能直接读配置文件
      * （拼字符串 + FastKV 取锁），走 3 秒 TTL 的进程内缓存。
@@ -60,17 +67,6 @@ class StackTraceGuardFeature : BaseFeature() {
     @Volatile
     private var enabled: () -> Boolean = { DEFAULT_ENABLED }
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(
-            object : SimpleFeatureSettingsProvider(
-                ID,
-                name(),
-                "微信遍历调用栈探测 hook 痕迹时，自动摘掉 Xposed/LSPosed 与 Hchat 自身的栈帧。" +
-                    "默认开启，无需任何配置。",
-                FeatureSettingsProvider.CATEGORY_ENHANCE
-            ) {}
-        )
-    }
 
     override fun onFeatureInstall(context: FeatureContext) {
         val config = context.configStore()

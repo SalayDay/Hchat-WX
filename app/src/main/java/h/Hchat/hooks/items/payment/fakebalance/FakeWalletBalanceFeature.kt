@@ -30,9 +30,9 @@ class FakeWalletBalanceFeature : BaseFeature() {
 
     override fun name(): String = "伪造零钱"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(FakeWalletBalanceSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        FakeWalletBalanceSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = FakeWalletBalanceHooker(context)

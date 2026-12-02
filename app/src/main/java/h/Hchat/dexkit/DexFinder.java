@@ -85,7 +85,8 @@ public class DexFinder {
     private final SharedPreferences cachePrefs;
     private final String runtimeCacheKey;
     private volatile boolean resolvedAll;
-    private volatile boolean cacheLoadAttempted;
+    private boolean cacheLoadAttempted;
+    private boolean snapshotLoaded;
     private boolean cacheDescriptorInvalid;
 
     // AddMsg 处理类
@@ -327,10 +328,7 @@ public class DexFinder {
             logDetail("resolveAll 已完成，跳过重复解析");
             return;
         }
-        receiveUnionLocatorResolved = false;
-        openUnionLocatorResolved = false;
-        networkQueueLocatorResolved = false;
-        if (loadCache()) {
+        if (ensureSnapshotLoaded()) {
             resolvedAll = true;
             if (!isSendTextLocatorCacheCurrent()) {
                 resolveSendTextMsg();
@@ -3631,14 +3629,16 @@ public class DexFinder {
     }
 
     // ============ DexKit 结果缓存 ============
-    private boolean ensureSnapshotLoaded() {
+    private synchronized boolean ensureSnapshotLoaded() {
         if (resolvedAll) return true;
-        if (cacheLoadAttempted) return false;
-        return loadCache();
+        if (!cacheLoadAttempted) {
+            snapshotLoaded = loadCache();
+            cacheLoadAttempted = true;
+        }
+        return snapshotLoaded;
     }
 
     private boolean loadCache() {
-        cacheLoadAttempted = true;
         if (cachePrefs == null || runtimeCacheKey.length() == 0) return false;
         try {
             String savedKey = cachePrefs.getString(CACHE_KEY, "");

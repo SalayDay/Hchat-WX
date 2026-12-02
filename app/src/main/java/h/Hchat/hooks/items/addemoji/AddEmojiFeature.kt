@@ -43,9 +43,9 @@ class AddEmojiFeature : BaseFeature() {
 
     override fun name(): String = "图片保存为表情"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(AddEmojiSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        AddEmojiSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = AddEmojiRuntime(context, ::logFeatureError, ::logFeatureBoot)

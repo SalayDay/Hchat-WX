@@ -26,9 +26,9 @@ class MultiRecallFeature : BaseFeature() {
 
     override fun name(): String = "多选撤回"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MultiRecallSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MultiRecallSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = MultiRecallHooker(context, ::logError)

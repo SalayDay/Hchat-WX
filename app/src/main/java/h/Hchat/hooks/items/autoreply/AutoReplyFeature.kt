@@ -12,9 +12,9 @@ class AutoReplyFeature : BaseFeature() {
 
     override fun name(): String = "自动回复"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(AutoReplySettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        AutoReplySettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         subscribe(Events.DexReady::class.java) {

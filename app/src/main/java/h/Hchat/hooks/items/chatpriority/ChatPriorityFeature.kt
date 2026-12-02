@@ -35,9 +35,9 @@ class ChatPriorityFeature : BaseFeature() {
 
     override fun name(): String = "优先级"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(ChatPrioritySettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        ChatPrioritySettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = ChatPriorityRuntime(context) { message, throwable ->
@@ -86,6 +86,12 @@ private class ChatPriorityRuntime(
     @Volatile private var activeRowClass: Class<*>? = null
     @Volatile private var lastRefreshAt = 0L
     @Volatile private var lastRefreshEntries = -1
+    /** 配置指纹：只有“优先级内容真的变了”才允许立刻再刷一次，重复触发源自动合并。 */
+    @Volatile private var lastRefreshFingerprint = 0
+    /** 首次重排前的原生顺序（wxid 序列），用于移除优先级后恢复宿主排序。 */
+    @Volatile private var nativeOrder: List<String> = emptyList()
+    /** 定位到的首页列表容器 + adapter；命中期间不再遍历视图树（burst 单次 25~36ms 的来源）。 */
+    @Volatile private var cachedBinding: java.lang.ref.WeakReference<HomeRowsBinding>? = null
     private val applyLogged = AtomicBoolean(false)
     private val menuLogged = AtomicBoolean(false)
     private val missingLogged = AtomicBoolean(false)
@@ -103,11 +109,25 @@ private class ChatPriorityRuntime(
     @Volatile private var lastActivity: java.lang.ref.WeakReference<android.app.Activity>? = null
     @Volatile private var entryCount = 0
     @Volatile private var installFinished = false
-    private var conversationSubscription: h.Hchat.hooks.api.conversation.WeChatConversationChangeApi.Subscription? = null
+    private var conversationSubscription: h.Hchat.hooks.api.runtime.WeChatDatabaseListenerApi.Subscription? = null
     private var listener: SharedPreferences.OnSharedPreferenceChangeListener? = null
 
-    /** 会话变更去抖后重新应用顺序；声明在 init 之前，避免初始化顺序问题。 */
-    private val defenderTask = Runnable { refreshHomeImmediately() }
+    /**
+     * 会话变更的合并刷新任务。
+     *
+     * 触发条件是「静默期已满足」或「最早一个待刷新事件已经等满硬上限」，
+     * 由 [scheduleDefenderBurst] 计算，不会被持续到达的新消息无限推迟。
+     */
+    private val defenderTask = Runnable { flushDefenderBurst() }
+
+    /** 下一次合并刷新的预计触发时刻（elapsedRealtime，0 表示当前没有排队）。 */
+    @Volatile private var defenderScheduledAt = 0L
+
+    /** 本轮合并窗口里第一个待刷新事件的时刻；0 表示窗口尚未打开。 */
+    @Volatile private var defenderPendingSince = 0L
+
+    /** 上一次合并刷新（非配置保存）的时刻；用于最小刷新间隔。 */
+    @Volatile private var lastBurstFlushAt = 0L
 
     init {
         reload()
@@ -170,22 +190,89 @@ private class ChatPriorityRuntime(
 
     /**
      * 微信收到新消息时会局部更新会话（把该会话挪到最前），这会临时把优先会话挤下去。
-     * 监听模块已有的会话变更事件，300ms 去抖后重新应用顺序。
+     * 监听 rconversation 的原始数据库写入事件，合并后重新应用顺序。
+     *
+     * 这里刻意**不走** `WeChatConversationChangeApi`：那条链路每来一次写库都会
+     * `conversationApi.getConversation(username)` 同步查一次库，而优先级功能只需要
+     * 「哪条会话被改了」。直接订阅数据库变更、从 ContentValues / whereArgs 里取
+     * username，零查询、零对象构造（除了这个轻量事件本身）。
      */
     private fun installConversationChangeDefender() {
         runCatching {
-            val changes = h.Hchat.hooks.api.core.WeChatApis.conversationChanges() ?: return
-            conversationSubscription = changes.subscribe { change ->
+            val database = h.Hchat.hooks.api.core.WeChatApis.databaseChanges() ?: return
+            conversationSubscription = database.subscribe { change ->
+                if (change == null) return@subscribe
+                if (!"rconversation".equals(change.table, ignoreCase = true)) return@subscribe
                 val levelsNow = levels
                 if (levelsNow.isEmpty()) return@subscribe
                 // 只有变更涉及“已设优先级”的会话时才重排：新消息会让所有会话都触发一次变更，
                 // 无条件重排会在消息线程上反复扫描列表，直接拖慢收消息。
-                val affected = runCatching { change?.affectedUsernames().orEmpty() }.getOrDefault(emptyArray())
+                val affected = runCatching { changedUsernames(change) }.getOrDefault(emptyList())
                 if (affected.none { levelsNow.containsKey(it) }) return@subscribe
-                mainHandler.removeCallbacks(defenderTask)
-                mainHandler.postDelayed(defenderTask, DEFENDER_DELAY_MS)
+                scheduleDefenderBurst(android.os.SystemClock.elapsedRealtime())
             }
         }.onFailure { logger("优先级：会话变更监听未安装，仅依赖分页刷新", it) }
+    }
+
+    /**
+     * 只从变更快照里取 username，不查库。
+     *
+     * UPDATE / DELETE 的 where 条件里通常带 username，INSERT 的值里有 username，
+     * 两者都覆盖；取不到就返回空集合，交给“本次不影响优先级”处理。
+     */
+    private fun changedUsernames(change: h.Hchat.hooks.api.model.DatabaseChange): List<String> {
+        val result = LinkedHashSet<String>(2)
+        val values = change.values
+        if (values != null) {
+            val valueName = runCatching { values.getAsString("username") }.getOrNull()
+            if (!valueName.isNullOrEmpty()) result.add(valueName)
+        }
+        val where = change.whereClause
+        if (!where.isNullOrEmpty() && where.contains("username", ignoreCase = true)) {
+            change.whereArgs?.forEach { arg -> if (!arg.isNullOrEmpty()) result.add(arg) }
+        }
+        return result.toList()
+    }
+
+    /**
+     * 合并会话变更：静默期 [DEFENDER_QUIET_MS] 内不再来新事件就刷新，
+     * 但最早那个事件最多等 [DEFENDER_MAX_WAIT_MS]，避免持续消息把刷新永久推迟。
+     *
+     * 只在「新的预计触发时刻早于已排队时刻」时才重排 Handler 队列，
+     * 因此稳态下每个合并窗口只 post 一次。
+     */
+    private fun scheduleDefenderBurst(now: Long) {
+        if (levels.isEmpty()) return
+        synchronized(defenderTask) {
+            if (defenderPendingSince == 0L) defenderPendingSince = now
+            val due = chatPriorityBurstGate(
+                due = chatPriorityBurstDueAt(
+                    now = now,
+                    pendingSince = defenderPendingSince,
+                    quietMs = DEFENDER_QUIET_MS,
+                    maxWaitMs = DEFENDER_MAX_WAIT_MS
+                ),
+                lastFlushAt = lastBurstFlushAt,
+                minIntervalMs = DEFENDER_MIN_INTERVAL_MS
+            )
+            // 截止时刻单调不减：更晚才需要重排，把触发点往后推（尾沿去抖）。
+            if (!chatPriorityBurstShouldReschedule(defenderScheduledAt, due)) return
+            mainHandler.removeCallbacks(defenderTask)
+            defenderScheduledAt = due
+            mainHandler.postDelayed(defenderTask, (due - now).coerceAtLeast(0L))
+        }
+    }
+
+    /** 合并窗口到期：清空窗口状态并执行一次刷新（不走配置保存的 500ms 去重）。 */
+    private fun flushDefenderBurst() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        synchronized(defenderTask) {
+            defenderScheduledAt = 0L
+            defenderPendingSince = 0L
+        }
+        if (levels.isEmpty()) return
+        lastBurstFlushAt = now
+        refreshHome(null, REASON_BURST, dedupe = false)
     }
 
     @Synchronized
@@ -315,10 +402,11 @@ private class ChatPriorityRuntime(
     private fun applyOrder(
         list: MutableList<Any?>,
         dataSource: Any? = lastPageSource?.get(),
-        rowClassHint: Class<*>? = activeRowClass
+        rowClassHint: Class<*>? = activeRowClass,
+        captureNative: Boolean = false
     ): ApplyResult? {
         val levelsNow = levels
-        if (levelsNow.isEmpty()) return null
+        if (levelsNow.isEmpty()) return restoreNativeOrder(list)
         val rowClass = list.firstNotNullOfOrNull { rows.rowClass(it) } ?:
             rowClassHint ?: rows.rowClassFromSource(dataSource)
         if (rowClass == null) {
@@ -330,6 +418,13 @@ private class ChatPriorityRuntime(
         installPriorityComparator(rowClass)
         if (list.isNotEmpty()) rows.observeRealRows(list, levelsNow.keys)
         val inserted = insertMissingPriorities(list, levelsNow, dataSource, rowClass)
+        // 记录“我们动手之前”的原生顺序：分页 Hook 拿到的就是微信自己的顺序，
+        // 移除优先级后靠它把列表恢复回去（后续新增的会话按现有相对位置追加）。
+        // 只有“刚拿到微信原生分页结果”的那条路径才能刷新基线；
+        // 即时刷新面对的是已经被我们改过顺序的同一份列表，不能覆盖基线。
+        if (captureNative) {
+            nativeOrder = list.asSequence().mapNotNull { usernameOf(it) }.toList()
+        }
         val line = list.map { ChatPriorityPolicy.Row(usernameOf(it).orEmpty(), timeOf(it)) }
         val order = ChatPriorityPolicy.order(line, levelsNow, setTimes)
         val reordered = order.indices.any { order[it] != it }
@@ -349,6 +444,55 @@ private class ChatPriorityRuntime(
         }
         if (changed) logTopOrder(list, "重排后")
         return if (changed) ApplyResult(true, inserted) else null
+    }
+
+    /**
+     * 取消全部优先级后，把列表恢复成 [nativeOrder] 记录的原生顺序。
+     *
+     * 只调整**当前页已有**的行：不认识的 wxid（用户新收到消息产生的新会话）保持
+     * 现有相对顺序并排在已知行之后，因此不会把新消息挤到错误位置。
+     */
+    private fun restoreNativeOrder(list: MutableList<Any?>): ApplyResult? {
+        if (list.isEmpty()) return null
+        val reference = nativeOrder
+        if (reference.isEmpty()) return restoreByNativeTime(list)
+        val ranks = HashMap<String, Int>(reference.size * 2)
+        reference.forEachIndexed { index, name ->
+            if (name.isNotEmpty()) ranks.putIfAbsent(name, index)
+        }
+        if (ranks.isEmpty()) return null
+        val original = list.toList()
+        val ordered = original.withIndex().sortedWith(
+            compareBy(
+                { ranks[usernameOf(it.value).orEmpty()] ?: Int.MAX_VALUE },
+                { it.index }
+            )
+        ).map { it.index }
+        if (ordered.indices.all { ordered[it] == it }) return ApplyResult(false, 0)
+        val changed = runCatching {
+            list.clear()
+            ordered.forEach { list.add(original[it]) }
+            true
+        }.getOrDefault(false)
+        return if (changed) ApplyResult(true, 0) else null
+    }
+
+    /**
+     * 没有基线时的兜底：微信首页原生顺序就是 `conversationTime` 倒序。
+     * 只重排**有时间的行**，取不到时间的行保持在末尾，避免打乱刚插入的新会话。
+     */
+    private fun restoreByNativeTime(list: MutableList<Any?>): ApplyResult? {
+        val original = list.toList()
+        val ordered = original.withIndex().sortedWith(
+            compareByDescending<IndexedValue<Any?>> { timeOf(it.value) }.thenBy { it.index }
+        ).map { it.index }
+        if (ordered.indices.all { ordered[it] == it }) return ApplyResult(false, 0)
+        val changed = runCatching {
+            list.clear()
+            ordered.forEach { list.add(original[it]) }
+            true
+        }.getOrDefault(false)
+        return if (changed) ApplyResult(true, 0) else null
     }
 
     /** 缺页会话用首页数据源的原生 builder 构造完整行，绝不复制别人的标题/摘要。 */
@@ -390,8 +534,9 @@ private class ChatPriorityRuntime(
         }
     }
 
-    /** 只记录排序位置，不把会话 wxid 写入日志。 */
+    /** 只记录排序位置，不把会话 wxid 写入日志；日志采集关闭时整段跳过，连分配都不做。 */
     private fun logTopOrder(list: List<Any?>, stage: String) {
+        if (!HLog.isCaptureEnabled()) return
         val top = list.take(5).mapIndexedNotNull { index, row ->
             val level = ChatPriorityPolicy.effectiveLevel(levels[usernameOf(row)])
             if (level > 0) "${index + 1}:$level" else null
@@ -424,19 +569,34 @@ private class ChatPriorityRuntime(
         val beforeCount: Int = 0
     )
 
+    /** 配置保存 / 长按面板改动：保持原有语义，立即刷新且带 500ms 重复调用去重。 */
     private fun refreshHomeImmediately(hint: android.app.Activity? = null) {
+        refreshHome(hint, REASON_CONFIG, dedupe = true)
+    }
+
+    /**
+     * 刷新首页顺序。
+     *
+     * @param reason 只用于日志区分「配置保存」与「消息合并」两条来源。
+     * @param dedupe 配置保存会同时触发直接调用与偏好监听，需要去重；
+     *               消息合并窗口已经由 [scheduleDefenderBurst] 限速，不能再被去重吞掉。
+     */
+    private fun refreshHome(hint: android.app.Activity?, reason: String, dedupe: Boolean) {
         refreshStages.clear()
-        HLog.event("[Hchat:ChatPriority] 触发即时刷新：entries=${levels.size} hint=${hint?.javaClass?.simpleName}")
-        // 没有配置时首页应保持原生顺序；此时不需要动列表，也不该打“顺序已正确”的假结论。
-        if (levels.isEmpty()) {
-            HLog.event("[Hchat:ChatPriority] 当前没有优先会话，跳过重排（保持微信原生顺序）")
+        val now = android.os.SystemClock.elapsedRealtime()
+        val fingerprint = levels.hashCode() * 31 + setTimes.hashCode()
+        // 同一份配置在 500ms 内的重复触发（保存后直接调用 + 偏好监听各一次）合并成一次；
+        // 配置内容变了（含“移除最后一条”→ levels 变空）指纹必变，一定放行。
+        if (dedupe && fingerprint == lastRefreshFingerprint &&
+            now - lastRefreshAt < REFRESH_DEDUPE_MS
+        ) {
             return
         }
-        // 保存会同时触发“直接调用”和“配置变更监听”两次刷新，去重避免重复插入/重复日志。
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastRefreshAt < REFRESH_DEDUPE_MS && lastRefreshEntries == levels.size) return
         lastRefreshAt = now
         lastRefreshEntries = levels.size
+        lastRefreshFingerprint = fingerprint
+        // 注意：levels 为空时也必须刷新一次——把之前被重排过的列表恢复成原生顺序，
+        // 否则取消最后一个优先级后首页会停在被我们改过的顺序上。
         attemptRefresh(hint, 0)
     }
 
@@ -451,9 +611,8 @@ private class ChatPriorityRuntime(
                     return@onSuccess
                 }
                 val posted = mainHandler.post {
-                    HLog.event("[Hchat:ChatPriority] 刷新执行：attempt=$attempt activity=${activity.javaClass.simpleName}")
                     // 不在 Handler.post lambda 内使用 return@post；那会跳过重试和终态日志。
-                    val outcome = runCatching { refreshOnMain(activity) }
+                    val outcome = runCatching { refreshOnMain(activity, attempt) }
                         .onFailure { logger("优先级：即时刷新首页失败（attempt=$attempt）", it) }
                         .getOrElse { RefreshAttemptResult() }
                     when {
@@ -469,13 +628,22 @@ private class ChatPriorityRuntime(
     }
 
     /** 单次尝试返回状态，由外层统一负责重试/失败日志。 */
-    private fun refreshOnMain(activity: android.app.Activity): RefreshAttemptResult {
-        val binding = findHomeRows(activity.window?.decorView)
+    private fun refreshOnMain(activity: android.app.Activity, attempt: Int): RefreshAttemptResult {
+        val binding = resolveHomeRows(activity)
             ?: return RefreshAttemptResult(
                 retry = true,
                 stage = "no-home-list",
                 detail = "没有找到带首页会话行的 RecyclerView/ListView"
             )
+        // 滚动/惯性滑动期间 notifyDataSetChanged 会直接掉帧：首轮先让一次，
+        // 重试轮无论状态如何都继续执行，保证顺序最终一定被修正（不会饿死）。
+        if (attempt == 0 && isHomeListScrolling(binding.widget)) {
+            return RefreshAttemptResult(
+                retry = true,
+                stage = "home-scrolling",
+                detail = "首页列表正在滚动或惯性滑动，延后一次"
+            )
+        }
         val source = lastPageSource?.get()
         val before = binding.list.size
         val applied = applyOrder(binding.list, source, activeRowClass)
@@ -495,18 +663,51 @@ private class ChatPriorityRuntime(
         return RefreshAttemptResult(binding = binding, apply = applied, beforeCount = before)
     }
 
+    /**
+     * 首页会话列表是否正在滚动（拖动或惯性滑动）。
+     *
+     * 只对 RecyclerView 分支判定；取不到状态时按“静止”处理，避免把功能卡死。
+     * 每次只做一次已解析方法的调用，不做字段扫描。
+     */
+    private fun isHomeListScrolling(widget: android.view.View): Boolean {
+        if (!DEFER_WHILE_SCROLLING) return false
+        if (!widget.javaClass.name.contains(RECYCLER_VIEW)) return false
+        val state = runCatching {
+            KavaReflector.invokeMethod(widget, "getScrollState") as? Int
+        }.getOrNull() ?: return false
+        // 0 = SCROLL_STATE_IDLE，1 = DRAGGING，2 = SETTLING
+        return state != 0
+    }
+
     private fun logRefreshResult(result: RefreshAttemptResult) {
         val binding = result.binding ?: return
         val applied = result.apply ?: return
-        if (!applied.changed) {
-            HLog.event("[Hchat:ChatPriority] 保存后检查完成：顺序已正确，无需调整（${binding.list.size} 条）")
-        } else {
-            HLog.event(
+        if (!applied.changed) return
+        HLog.event(
                 "[Hchat:ChatPriority] 保存后已即时刷新首页列表：${result.beforeCount}→${binding.list.size} 条，" +
                     "补入=${applied.inserted}，入口=${binding.widget.javaClass.simpleName}，" +
-                    "adapter=${binding.adapter.javaClass.simpleName}"
-            )
+                "adapter=${binding.adapter.javaClass.simpleName}"
+        )
+    }
+
+    /**
+     * 复用上次定位到的首页列表容器。
+     *
+     * burst 刷新每次重新遍历视图树要 25~36ms（日志里“候选=2”就是那次全树扫描）；
+     * 这里在缓存仍有效（View 附着、adapter 未换）时直接返回，单次降到一次字段读取。
+     */
+    private fun resolveHomeRows(activity: android.app.Activity): HomeRowsBinding? {
+        cachedBinding?.get()?.let { cached ->
+            val attached = cached.widget.isAttachedToWindow && cached.widget.parent != null
+            val sameAdapter = runCatching {
+                KavaReflector.invokeMethod(cached.widget, "getAdapter") === cached.adapter
+            }.getOrDefault(false)
+            if (attached && sameAdapter) return cached
+            cachedBinding = null
         }
+        val found = findHomeRows(activity.window?.decorView) ?: return null
+        cachedBinding = java.lang.ref.WeakReference(found)
+        return found
     }
 
     /** 同时支持 8.0.80 的 RecyclerView 与 ConversationListView 两条首页分支。 */
@@ -782,6 +983,11 @@ private class ChatPriorityRuntime(
         pendingMenuTalker = null
         pendingMenuActivity = null
         mainHandler.removeCallbacks(defenderTask)
+        synchronized(defenderTask) {
+            defenderScheduledAt = 0L
+            defenderPendingSince = 0L
+        }
+        lastBurstFlushAt = 0L
         runCatching { conversationSubscription?.unsubscribe() }
         conversationSubscription = null
         listener?.let { store.stopObserving(it) }
@@ -802,6 +1008,28 @@ private class ChatPriorityRuntime(
         const val MAX_REFRESH_ATTEMPTS = 3
         const val REFRESH_RETRY_DELAY_MS = 250L
         const val REFRESH_DEDUPE_MS = 500L
-        const val DEFENDER_DELAY_MS = 300L
+
+        /** 消息合并窗口：静默期。与旧的 300ms 去抖保持一致，避免改变手感。 */
+        const val DEFENDER_QUIET_MS = 300L
+
+        /**
+         * 消息合并窗口的硬上限：持续收消息时最早的待刷新事件最多等这么久。
+         * 900ms = 3 个静默期，既不会让顺序长时间错乱，也不会每 300ms 全量重排一次。
+         */
+        const val DEFENDER_MAX_WAIT_MS = 900L
+
+        /**
+         * 两次合并刷新的最小间隔。
+         *
+         * 单靠 300ms 去抖时，事件以 400ms 节奏到达仍会每 400ms 全量重排一次；
+         * 加这道下限后最坏约每 700ms 一次，同时不会影响配置保存的立即刷新。
+         */
+        const val DEFENDER_MIN_INTERVAL_MS = 300L
+
+        /** 首页列表滚动时延后一次刷新，避免在滑动中断 notifyDataSetChanged。 */
+        const val DEFER_WHILE_SCROLLING = true
+
+        const val REASON_CONFIG = "config"
+        const val REASON_BURST = "burst"
     }
 }

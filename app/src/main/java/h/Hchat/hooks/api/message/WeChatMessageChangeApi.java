@@ -67,6 +67,18 @@ public final class WeChatMessageChangeApi {
         }
     }
 
+    /**
+     * 判断 INSERT 快照是否足以直接建消息的列集。
+     *
+     * 这里不包含 msgSource：{@code WeChatMessageStoreApi} 的查询投影里没有这一列，
+     * 若把它当成必备列，会把本来带着 msgSource 的完整快照逼去读库，
+     * 反而丢掉 msgSource。其余列与查询投影一致。
+     */
+    private static final String[] STORED_COLUMNS = {
+            "msgSvrId", "type", "status", "isSend", "createTime", "talker",
+            "content", "imgPath", "reserved", "transContent", "flag"
+    };
+
     private final WeChatDatabaseListenerApi databaseListenerApi;
     private final WeChatMessageStoreApi messageStoreApi;
     private final WeChatAccountApi accountApi;
@@ -127,6 +139,8 @@ public final class WeChatMessageChangeApi {
 
     private void onDatabaseChanged(DatabaseChange change) {
         if (change == null || !isMessageTable(change.table)) return;
+        // 没有订阅者时不解析消息对象：避免白跑一次数据库查询。
+        if (listeners.isEmpty()) return;
         WeChatMessage message = resolveMessage(change);
         MessageChange event = new MessageChange(change, message);
         for (Listener listener : listeners) {
@@ -146,27 +160,52 @@ public final class WeChatMessageChangeApi {
                 || lower.endsWith("_message");
     }
 
+    /**
+     * INSERT 的 ContentValues 往往只带「应用显式写入」的列：
+     * 列缺失、库默认值、列名别名都会让直接构造的消息丢字段
+     * （例如 isSend/createTime 为 0，消息方向、时间全错）。
+     *
+     * 因此只有「核心字段全部命中」时才直接用快照；否则回去读库。
+     * 读库也失败时才退化为快照构造，保证事件本身不丢。
+     */
     private WeChatMessage resolveMessage(DatabaseChange change) {
         long msgId = resolveMsgId(change);
+        ContentValues values = change.values;
         if (msgId > 0 && messageStoreApi != null) {
+            if (values != null && hasCoreStoredFields(values)) {
+                return messageFromValues(values, msgId);
+            }
             WeChatMessage stored = messageStoreApi.getMessageById(msgId);
             if (stored != null) return stored;
         }
-        if (change.values == null) return null;
+        return values != null ? messageFromValues(values, msgId) : null;
+    }
+
+    /** 直接从 ContentValues 建消息时，必须存在的核心列。 */
+    private static boolean hasCoreStoredFields(ContentValues values) {
+        // 与 WeChatMessage 实体字段一一对应：缺任何一列都说明这是
+        // 部分行或库会补默认值，必须回去读库。
+        for (String column : STORED_COLUMNS) {
+            if (!values.containsKey(column)) return false;
+        }
+        return true;
+    }
+
+    private WeChatMessage messageFromValues(ContentValues values, long msgId) {
         return new WeChatMessage(
                 msgId,
-                longValue(change.values, "msgSvrId"),
-                intValue(change.values, "type"),
-                intValue(change.values, "status"),
-                intValue(change.values, "isSend"),
-                longValue(change.values, "createTime"),
-                str(change.values, "talker"),
-                str(change.values, "content"),
-                str(change.values, "imgPath"),
-                str(change.values, "reserved"),
-                str(change.values, "transContent"),
-                intValue(change.values, "flag"),
-                str(change.values, "msgSource"),
+                longValue(values, "msgSvrId"),
+                intValue(values, "type"),
+                intValue(values, "status"),
+                intValue(values, "isSend"),
+                longValue(values, "createTime"),
+                str(values, "talker"),
+                str(values, "content"),
+                str(values, "imgPath"),
+                str(values, "reserved"),
+                str(values, "transContent"),
+                intValue(values, "flag"),
+                str(values, "msgSource"),
                 selfWxId());
     }
 
@@ -190,8 +229,7 @@ public final class WeChatMessageChangeApi {
 
     private long msgIdFromWhere(String whereClause, String[] whereArgs) {
         if (TextUtils.isEmpty(whereClause) || whereArgs == null || whereArgs.length == 0) return 0L;
-        String where = whereClause.toLowerCase(java.util.Locale.US);
-        if (!where.contains("msgid")) return 0L;
+        if (!containsAsciiIgnoreCase(whereClause, "msgid")) return 0L;
         for (String arg : whereArgs) {
             if (TextUtils.isEmpty(arg)) continue;
             try {
@@ -200,6 +238,23 @@ public final class WeChatMessageChangeApi {
             } catch (Throwable ignored) {}
         }
         return 0L;
+    }
+
+    private static boolean containsAsciiIgnoreCase(String source, String needle) {
+        if (source == null || needle == null || needle.isEmpty() || source.length() < needle.length()) return false;
+        int limit = source.length() - needle.length();
+        for (int i = 0; i <= limit; i++) {
+            boolean match = true;
+            for (int j = 0; j < needle.length(); j++) {
+                char actual = source.charAt(i + j);
+                char wanted = needle.charAt(j);
+                if (actual == wanted) continue;
+                if (actual >= 'A' && actual <= 'Z') actual = (char) (actual + 32);
+                if (actual != wanted) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        return false;
     }
 
     private static String str(ContentValues values, String key) {

@@ -1,6 +1,7 @@
 package h.Hchat.hooks.items.script
 
 import h.Hchat.hooks.core.HookRegistry
+import h.Hchat.hooks.items.script.legacy.LegacyDispatchHooker
 import h.Hchat.utils.HLog
 import io.github.libxposed.api.XposedInterface.Chain
 import io.github.libxposed.api.XposedInterface.Hooker
@@ -68,31 +69,7 @@ internal object ScriptHookRegistry {
         return token
     }
 
-    /**
-     * 安装一个**由 Java 侧构造**的 Hooker（供旧脚本 API 兼容层使用）。
-     *
-     * 与 [install] 的区别：回调不是脚本函数名，而是一个已经翻译好的原生拦截器；
-     * 句柄照样按 pluginId 记账，插件卸载/重载时统一回收。
-     */
-    fun installHooker(
-        pluginId: String?,
-        executable: Executable,
-        hooker: Hooker,
-        label: String
-    ): Long {
-        val owner = pluginId?.takeIf { it.isNotBlank() }
-            ?: throw IllegalArgumentException("脚本 Hook 缺少插件 ID")
-        val handle = HookRegistry.get().hook(executable, hooker)
-        val token = nextToken.getAndIncrement()
-        installed[token] = InstalledHook(token, owner, label, executable, handle)
-        pluginTokens.compute(owner) { _, current ->
-            (current ?: Collections.synchronizedSet(LinkedHashSet())).apply { add(token) }
-        }
-        HLog.boot(
-            "$TAG $LABEL 已安装: plugin=$owner #$label -> ${executable.toGenericString()}（兼容模式）"
-        )
-        return token
-    }
+    internal fun allocateToken(): Long = nextToken.getAndIncrement()
 
     /** 取消一个 Hook；token 只在本插件范围内有效。 */
     fun unhook(pluginId: String?, token: Any?): Boolean {
@@ -101,8 +78,8 @@ internal object ScriptHookRegistry {
             is String -> token.trim().toLongOrNull()
             else -> null
         } ?: return false
-        val entry = installed[id] ?: return false
         val owner = pluginId?.takeIf { it.isNotBlank() }
+        val entry = installed[id] ?: return LegacyDispatchHooker.unregister(owner, id)
         if (owner != null && owner != entry.pluginId) {
             HLog.e("$TAG $LABEL 忽略跨插件卸载: plugin=$owner token=$id 属于 ${entry.pluginId}")
             return false
@@ -113,6 +90,7 @@ internal object ScriptHookRegistry {
     /** 回收某个插件的全部 Hook。插件卸载、禁用、重载和加载失败都必须调用。 */
     fun unhookPlugin(pluginId: String?) {
         val owner = pluginId?.takeIf { it.isNotBlank() } ?: return
+        LegacyDispatchHooker.unregisterPlugin(owner)
         val tokens = pluginTokens.remove(owner) ?: return
         val snapshot = synchronized(tokens) { tokens.toList() }
         var removed = 0
@@ -125,6 +103,7 @@ internal object ScriptHookRegistry {
 
     /** 回收全部脚本 Hook。 */
     fun unhookAll() {
+        LegacyDispatchHooker.clearHooks()
         for (token in installed.keys.toList()) {
             installed[token]?.let { remove(it) }
         }

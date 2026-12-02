@@ -25,9 +25,9 @@ class ProfileIdFeature : BaseFeature() {
 
     override fun name(): String = "资料页显示ID"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(ProfileIdSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        ProfileIdSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         install(context.hostContext(), context.hostClassLoader())

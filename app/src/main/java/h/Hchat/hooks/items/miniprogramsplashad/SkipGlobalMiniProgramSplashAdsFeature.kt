@@ -21,9 +21,9 @@ class SkipGlobalMiniProgramSplashAdsFeature : BaseFeature() {
 
     override fun name(): String = "跳过全局小程序开屏广告"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(SkipGlobalMiniProgramSplashAdsSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        SkipGlobalMiniProgramSplashAdsSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = SkipGlobalMiniProgramSplashAdsRuntime(context, ::logFeatureError)

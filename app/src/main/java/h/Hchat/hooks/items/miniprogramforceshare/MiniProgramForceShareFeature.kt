@@ -37,16 +37,14 @@ class MiniProgramForceShareFeature : BaseFeature() {
 
     override fun name(): String = "小程序强制分享"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(
-            object : SimpleFeatureSettingsProvider(
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        object : SimpleFeatureSettingsProvider(
                 ID,
                 name(),
                 "拦截 hideShareMenu，禁止小程序隐藏右上角转发入口",
                 FeatureSettingsProvider.CATEGORY_PRACTICAL
             ) {}
-        )
-    }
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         DexInstallScheduler.schedule(ID, name()) { installHooks(context) }

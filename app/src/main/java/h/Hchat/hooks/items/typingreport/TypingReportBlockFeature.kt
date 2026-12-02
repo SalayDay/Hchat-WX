@@ -20,9 +20,9 @@ class TypingReportBlockFeature : BaseFeature() {
 
     override fun name(): String = "拦截正在输入上报"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(TypingReportBlockSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        TypingReportBlockSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = TypingReportBlockHooker(context, ::logFeatureError)

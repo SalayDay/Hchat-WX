@@ -75,16 +75,25 @@ internal class IdleNativeHandle(
         runCatching(onIdleRelease)
     }
 
-    override fun close() = lock.withLock {
-        if (closed) return@withLock
-        check(depth == 0) { "不能在正在执行的 native 查询内部关闭引擎" }
-        closed = true
+    /** Drops the current native index while keeping the managed facade reusable. */
+    fun releaseIfIdle() = lock.withLock {
+        if (depth == 0) releaseCurrent()
+    }
+
+    private fun releaseCurrent() {
         ticket++
         pending?.cancel()
         pending = null
         val oldHandle = handle
         handle = 0L
         if (oldHandle != 0L) release(oldHandle)
+    }
+
+    override fun close() = lock.withLock {
+        if (closed) return@withLock
+        check(depth == 0) { "不能在正在执行的 native 查询内部关闭引擎" }
+        closed = true
+        releaseCurrent()
     }
 }
 

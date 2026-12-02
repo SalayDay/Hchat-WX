@@ -13,9 +13,14 @@ class ScriptPluginFeature : BaseFeature() {
 
     override fun name(): String = "脚本插件"
 
+    override fun isEnabled(context: FeatureContext): Boolean = h.Hchat.preferences.HchatStorage
+        .preferences(context.hostContext(), ScriptPluginSettings.PREFS_NAME)
+        .getBoolean(ScriptPluginSettings.KEY_ENABLE, ScriptPluginSettings.DEFAULT_ENABLE)
+
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(ScriptPluginSettingsProvider())
+
     override fun onFeatureInit(context: FeatureContext) {
         h.Hchat.hooks.items.script.engine.RustScriptLibrary.prepare(context.hostContext())
-        registerSettingsProvider(ScriptPluginSettingsProvider())
     }
 
     override fun onFeatureInstall(context: FeatureContext) {

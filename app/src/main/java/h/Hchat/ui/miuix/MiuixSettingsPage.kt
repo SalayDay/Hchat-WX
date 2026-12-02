@@ -243,6 +243,8 @@ import h.Hchat.hooks.items.bottombar.BottomBarAutoHideFeature
 import h.Hchat.hooks.items.bottombarstyle.BottomBarStyleFeature
 import h.Hchat.hooks.items.bottombarstyle.BottomBarStyleStore
 import h.Hchat.hooks.items.menustyle.MenuStyleFeature
+import h.Hchat.hooks.items.homecard.HomeCardStyleFeature
+import h.Hchat.hooks.items.chatfooter.ChatFooterBeautifyFeature
 import h.Hchat.hooks.items.purify.ChatPurifyFeature
 import h.Hchat.hooks.items.bottombar.BottomBarAutoHideSettings
 import h.Hchat.hooks.items.chatanimation.ChatMessageEnterAnimationFeature
@@ -504,6 +506,8 @@ import h.Hchat.hooks.items.tablet.WeChatTabletSettings
 import h.Hchat.hooks.items.textspeech.TextSpeechFeature
 import h.Hchat.hooks.items.theme.ActivityResultBridge
 import h.Hchat.hooks.items.theme.ChatImmersionFeature
+import h.Hchat.hooks.items.secretfriends.SecretFriendsFeature
+import h.Hchat.hooks.items.theme.GlobalAccentColorFeature
 import h.Hchat.hooks.items.theme.GlobalBackgroundFeature
 import h.Hchat.hooks.items.theme.GlobalFontFeature
 import h.Hchat.hooks.items.theme.HchatAssetStore
@@ -1316,8 +1320,11 @@ object MiuixSettingsPage {
                                         val onlyDebug = group.providers.singleOrNull()
                                             ?.takeIf { it.featureId() == CrashReportSettingsProvider.ID }
                                         openDetail(
-                                            if (onlyDebug != null) DetailPage.Feature(onlyDebug, group)
-                                            else DetailPage.FeatureGroup(group)
+                                            when {
+                                                onlyDebug != null -> DetailPage.Feature(onlyDebug, group)
+                                                group.title == BEAUTY_GROUP_TITLE -> DetailPage.Beauty(group)
+                                                else -> DetailPage.FeatureGroup(group)
+                                            }
                                         )
                                     },
                                     onOpenScriptPluginReadme = { readmeDialogPlugin.value = it },
@@ -1345,6 +1352,20 @@ object MiuixSettingsPage {
                                     group = targetPage.group,
                                     listState = featureGroupListStates.getOrPut(targetPage.group) { LazyListState() },
                                     onBack = { popDetail() },
+                                    onOpenProvider = {
+                                        openDetail(DetailPage.Feature(it, targetPage.group))
+                                    }
+                                )
+                            } else if (targetPage is DetailPage.Beauty) {
+                                BeautySettingsPage(
+                                    group = targetPage.group,
+                                    providers = UIRegistry.get().getAllProviders(),
+                                    listState = featureGroupListStates.getOrPut(targetPage.group) {
+                                        LazyListState()
+                                    },
+                                    onBack = {
+                                        popDetail()
+                                    },
                                     onOpenProvider = {
                                         openDetail(DetailPage.Feature(it, targetPage.group))
                                     }
@@ -3388,33 +3409,36 @@ internal fun practicalFeatureGroups(
             )
         ),
         FeatureGroupEntry(
-            title = "美化",
+            title = BEAUTY_GROUP_TITLE,
             providers = practicalProviders.filterByIds(
-                MessageBubbleFeature.ID,
-                MessageTextColorFeature.ID,
-                HomeTextColorFeature.ID,
-                ChatTimeStyleFeature.ID,
-                InputHintFeature.ID,
-                HideChatAvatarFeature.ID,
-                RoundAvatarFeature.ID,
-                CustomFriendAvatarFeature.ID,
-                CustomBottomBarFeature.ID,
-                FloatingBottomBarSettings.FEATURE_ID,
-                ChatMessageEnterAnimationFeature.ID,
-                BottomBarAutoHideFeature.ID,
+                ThemePackFeature.ID,
                 GlobalBackgroundFeature.ID,
                 GlobalFontFeature.ID,
-                ThemePackFeature.ID,
-                ChatImmersionFeature.ID,
-                BottomBarStyleFeature.ID,
+                GlobalAccentColorFeature.ID,
+                BottomBarAutoHideFeature.ID,
                 PinnedBarPillFeature.ID,
-                ChatPurifyFeature.ID,
-                MenuStyleFeature.ID
+                CustomBottomBarFeature.ID,
+                FloatingBottomBarSettings.FEATURE_ID,
+                BottomBarStyleFeature.ID,
+                HomeTextColorFeature.ID,
+                HomeCardStyleFeature.ID,
+                ChatImmersionFeature.ID,
+                MessageBubbleFeature.ID,
+                MessageTextColorFeature.ID,
+                ChatMessageEnterAnimationFeature.ID,
+                ChatFooterBeautifyFeature.ID,
+                MenuStyleFeature.ID,
+                ChatTimeStyleFeature.ID,
+                RoundAvatarFeature.ID,
+                HideChatAvatarFeature.ID,
+                CustomFriendAvatarFeature.ID,
+                ChatPurifyFeature.ID
             )
         ),
         FeatureGroupEntry(
             title = "界面",
             providers = practicalProviders.filterByIds(
+                SecretFriendsFeature.ID,
                 SettingsFeature.ID,
                 PluginAgentEntryProvider.ID,
                 FloatingShortcutFeature.ID,
@@ -3926,6 +3950,8 @@ internal data class MainNavItem(
     val icon: ImageVector
 )
 
+internal const val BEAUTY_GROUP_TITLE = "美化"
+
 internal data class FeatureGroupEntry(
     val title: String,
     val providers: List<FeatureSettingsProvider>
@@ -3945,6 +3971,8 @@ internal data class TemplateVariable(
 internal sealed class DetailPage {
     object Search : DetailPage()
     data class FeatureGroup(val group: FeatureGroupEntry) : DetailPage()
+    /** 「美化」专用：按视觉域分 4 组渲染，其余分组仍走平铺列表。 */
+    data class Beauty(val group: FeatureGroupEntry) : DetailPage()
     data class Feature(
         val provider: FeatureSettingsProvider,
         val sourceGroup: FeatureGroupEntry? = null,
@@ -5120,6 +5148,10 @@ internal fun FeatureSettingsPage(
             onOpenScriptPluginManager
         )
         WeChatTabletFeature.ID -> WeChatTabletMiuixPage(context, provider, onBack)
+        GlobalAccentColorFeature.ID -> GlobalAccentColorMiuixPage(context, provider, onBack)
+        HomeCardStyleFeature.ID -> HomeCardStyleMiuixPage(context, provider, onBack)
+        ChatFooterBeautifyFeature.ID -> ChatFooterBeautifyMiuixPage(context, provider, onBack)
+        SecretFriendsFeature.ID -> SecretFriendsMiuixPage(context, provider, onBack)
         else -> UnsupportedFeaturePage(provider, onBack)
     }
 }

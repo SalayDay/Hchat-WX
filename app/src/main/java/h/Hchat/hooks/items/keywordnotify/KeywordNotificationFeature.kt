@@ -11,9 +11,9 @@ class KeywordNotificationFeature : BaseFeature() {
 
     override fun name(): String = "关键词通知"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(KeywordNotificationSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        KeywordNotificationSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         subscribe(Events.DexReady::class.java) {

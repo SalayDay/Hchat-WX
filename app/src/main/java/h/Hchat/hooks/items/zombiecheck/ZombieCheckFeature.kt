@@ -24,9 +24,9 @@ class ZombieCheckFeature : BaseFeature() {
 
     override fun name(): String = "僵尸粉检测"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(ZombieCheckSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        ZombieCheckSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         val currentRuntime = ZombieCheckRuntime(context.hostContext(), ::logRuntimeError)

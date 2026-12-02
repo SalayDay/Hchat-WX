@@ -11,6 +11,11 @@ object ConversationTabsStore {
     const val PREFS_NAME = "Hchat_conversation_tabs"
     fun accountKey(): String = ConversationGroupStore.accountKey()
 
+    fun hasEnabledAccount(context: Context): Boolean =
+        HchatStorage.preferences(context, PREFS_NAME).all.values.any { value ->
+            value is String && runCatching { JSONObject(value).optBoolean("enabled") }.getOrDefault(false)
+        }
+
     fun load(context: Context): ConversationTabsConfig {
         val account = accountKey()
         if (account.isBlank()) return ConversationTabsConfig()

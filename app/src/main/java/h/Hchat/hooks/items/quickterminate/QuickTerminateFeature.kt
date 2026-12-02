@@ -11,9 +11,9 @@ class QuickTerminateFeature : BaseFeature() {
 
     override fun name(): String = "快捷终止"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(QuickTerminateSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        QuickTerminateSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) = Unit
 

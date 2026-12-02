@@ -2,7 +2,6 @@ package h.Hchat.hooks.core
 
 import h.Hchat.event.EventBus
 import h.Hchat.event.EventHandler
-import h.Hchat.ui.FeatureSettingsProvider
 import h.Hchat.utils.HLog
 import h.Hchat.utils.KavaReflector
 
@@ -12,7 +11,6 @@ import h.Hchat.utils.KavaReflector
 abstract class BaseFeature : Feature {
     private val subscriptions = ArrayList<EventBus.Subscription>()
     private val trackedSubscriptions = ArrayList<Any>()
-    private val registeredProviderIds = ArrayList<String>()
     private var context: FeatureContext? = null
 
     @Throws(Throwable::class)
@@ -50,13 +48,7 @@ abstract class BaseFeature : Feature {
             }
         }
         trackedSubscriptions.clear()
-        for (featureId in registeredProviderIds) {
-            try {
-                context.uiRegistry().unregisterProvider(featureId)
-            } catch (_: Throwable) {
-            }
-        }
-        registeredProviderIds.clear()
+        this.context = null
     }
 
     @Throws(Throwable::class)
@@ -70,13 +62,6 @@ abstract class BaseFeature : Feature {
     }
 
     protected fun context(): FeatureContext? = context
-
-    protected fun registerSettingsProvider(provider: FeatureSettingsProvider?) {
-        val currentContext = context ?: return
-        if (provider == null) return
-        currentContext.uiRegistry().registerProvider(provider)
-        registeredProviderIds.add(provider.featureId())
-    }
 
     protected fun <E> subscribe(
         eventType: Class<E>,

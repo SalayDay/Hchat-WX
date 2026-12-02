@@ -36,9 +36,9 @@ class VoicePreviewFeature : BaseFeature() {
 
     override fun name(): String = "语音消息预览"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(VoicePreviewSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        VoicePreviewSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = VoicePreviewRuntime(context, ::logFeatureError)

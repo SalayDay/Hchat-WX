@@ -12,9 +12,9 @@ class GroupRenameMonitorFeature : BaseFeature() {
 
     override fun name(): String = "改名监控"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(GroupRenameMonitorSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        GroupRenameMonitorSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         GroupLeaveMonitorHighlighter.installProfileLinkClick(context, ::logError)

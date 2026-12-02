@@ -34,9 +34,9 @@ class ChatTimeStyleFeature : BaseFeature() {
 
     override fun name(): String = "会话时间样式"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(ChatTimeStyleSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        ChatTimeStyleSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = ChatTimeStyleRuntime(context)

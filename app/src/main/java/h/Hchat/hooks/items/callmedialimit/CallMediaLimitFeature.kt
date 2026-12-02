@@ -23,9 +23,9 @@ class CallMediaLimitFeature : BaseFeature() {
 
     override fun name(): String = "移除通话媒体限制"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(CallMediaLimitSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        CallMediaLimitSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = CallMediaLimitHooker(context, ::logRuntimeError)

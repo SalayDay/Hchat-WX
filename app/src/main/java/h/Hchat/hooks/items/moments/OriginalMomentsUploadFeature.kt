@@ -23,9 +23,9 @@ class OriginalMomentsUploadFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈原图上传"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(OriginalMomentsUploadSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        OriginalMomentsUploadSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = OriginalMomentsUploadHooker(context)

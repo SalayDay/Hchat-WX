@@ -20,11 +20,11 @@ class EmojiCollectionLimitFeature : BaseFeature() {
     override fun featureId() = ID
     override fun name() = "扩展表情收藏上限"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(object : SimpleFeatureSettingsProvider(
+    override fun settingsProviders(): List<FeatureSettingsProvider> = listOf(
+        object : SimpleFeatureSettingsProvider(
             ID, name(), "将本机收藏上限提高到 5000", FeatureSettingsProvider.CATEGORY_PRACTICAL
-        ) {})
-    }
+        ) {}
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         // 不要在这里取版本：onFeatureInstall 期间 WeChatApis 可能还没 init，

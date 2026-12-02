@@ -13,9 +13,9 @@ class MemberTitleFeature : BaseFeature() {
 
     override fun name(): String = "群员头衔"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MemberTitleSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MemberTitleSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         val store = MemberTitleStore(context.hostContext())

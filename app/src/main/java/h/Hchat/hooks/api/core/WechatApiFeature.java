@@ -44,6 +44,12 @@ public class WechatApiFeature implements Feature {
         return true;
     }
 
+    /** 公共 API 只提供能力，不注册设置入口；显式实现，避免依赖 Kotlin 默认方法桥。 */
+    @Override
+    public java.util.List<h.Hchat.ui.FeatureSettingsProvider> settingsProviders() {
+        return java.util.Collections.emptyList();
+    }
+
     @Override
     public void install(FeatureContext context) throws Throwable {
         WeChatNetworkDispatcher dispatcher = new WeChatNetworkDispatcher(this::log);

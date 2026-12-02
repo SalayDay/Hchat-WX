@@ -6,37 +6,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PinnedPillPolicyTest {
-    @Test fun matchesPinnedBarText() {
+    @Test fun matchesCollapsedAndExpandedLabels() {
         assertTrue(PinnedPillPolicy.isPinnedBarText("17个置顶聊天"))
-        assertTrue(PinnedPillPolicy.isPinnedBarText(" 1个置顶聊天 "))
-        assertFalse(PinnedPillPolicy.isPinnedBarText("置顶"))
-        assertFalse(PinnedPillPolicy.isPinnedBarText(""))
+        assertTrue(PinnedPillPolicy.isPinnedBarText(" １ 个置顶聊天 "))
+        assertTrue(PinnedPillPolicy.isPinnedBarText("折叠置顶聊天"))
+        assertTrue(PinnedPillPolicy.isPinnedBarText("2 pinned chats"))
+        assertTrue(PinnedPillPolicy.isPinnedBarText("Hide pinned chats"))
+        assertFalse(PinnedPillPolicy.isPinnedBarText("置顶聊天"))
+        assertFalse(PinnedPillPolicy.isPinnedBarText("取消置顶聊天"))
         assertFalse(PinnedPillPolicy.isPinnedBarText(null))
     }
 
-    @Test fun parsesCountFromText() {
-        assertEquals(17, PinnedPillPolicy.countOf("17个置顶聊天"))
-        assertEquals(1, PinnedPillPolicy.countOf("1个置顶聊天"))
-        assertEquals(-1, PinnedPillPolicy.countOf("置顶聊天"))
-        assertEquals(-1, PinnedPillPolicy.countOf(null))
+    @Test fun calculatesContentWidthAndPercentageLimits() {
+        assertEquals(240, PinnedPillPolicy.widthFor(1000, 0, 240))
+        assertEquals(320, PinnedPillPolicy.widthFor(320, 0, 400))
+        assertEquals(450, PinnedPillPolicy.widthFor(1000, 45, 240))
+        assertEquals(670, PinnedPillPolicy.widthFor(1000, 67, 240))
+        assertEquals(900, PinnedPillPolicy.widthFor(1000, 95, 240))
     }
 
-    @Test fun offsetSitsAboveBottomBar() {
-        // 底栏高 120px、间距 8px、未收起 → 上移 128px。
-        assertEquals(-128f, PinnedPillPolicy.offsetFor(120, 8, 0f), 0.001f)
-    }
-
-    @Test fun offsetFollowsBottomBarHideAnimation() {
-        // 底栏收起时 translationY 增大，胶囊跟着下移，仍保持 8px 间距。
-        assertEquals(-28f, PinnedPillPolicy.offsetFor(120, 8, 100f), 0.001f)
-        val shown = PinnedPillPolicy.offsetFor(120, 8, 0f)
-        val hidden = PinnedPillPolicy.offsetFor(120, 8, 128f)
-        assertTrue(hidden > shown)
-    }
-
-    @Test fun hiddenIsDetectedByTranslation() {
-        assertFalse(PinnedPillPolicy.isBarHidden(0f, 4f))
-        assertFalse(PinnedPillPolicy.isBarHidden(2f, 4f))
-        assertTrue(PinnedPillPolicy.isBarHidden(40f, 4f))
+    @Test fun keepsGapWhenBottomBarMoves() {
+        assertEquals(755, PinnedPillPolicy.topAboveBar(800, 36, 9))
+        assertEquals(855, PinnedPillPolicy.topAboveBar(900, 36, 9))
     }
 }

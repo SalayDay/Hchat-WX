@@ -6,6 +6,6 @@ import h.Hchat.ui.SimpleFeatureSettingsProvider
 class ChatMessageEnterAnimationSettingsProvider : SimpleFeatureSettingsProvider(
     ChatMessageEnterAnimationFeature.ID,
     "消息入场动效",
-    "新消息气泡以缩放淡入的方式出现，列表更跟手",
+    "仅对停在列表底部时新到的消息做 200ms 缩放淡入；首屏加载、滑动和局部刷新不播",
     FeatureSettingsProvider.CATEGORY_PRACTICAL
 )

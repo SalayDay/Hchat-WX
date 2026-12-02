@@ -14,9 +14,9 @@ class StatusTextLimitFeature : BaseFeature() {
 
     override fun name(): String = "解除状态词长度限制"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(StatusTextLimitSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        StatusTextLimitSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         install(context.hostContext(), context.hostClassLoader())

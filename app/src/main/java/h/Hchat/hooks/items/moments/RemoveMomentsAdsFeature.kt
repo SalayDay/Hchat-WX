@@ -15,9 +15,9 @@ class RemoveMomentsAdsFeature : BaseFeature() {
 
     override fun name(): String = "去除朋友圈广告"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(RemoveMomentsAdsSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        RemoveMomentsAdsSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         install(context.hostContext(), context.hostClassLoader())

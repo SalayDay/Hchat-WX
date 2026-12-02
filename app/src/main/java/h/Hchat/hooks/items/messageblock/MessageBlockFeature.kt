@@ -22,9 +22,9 @@ class MessageBlockFeature : BaseFeature() {
 
     override fun name(): String = "屏蔽消息"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MessageBlockSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MessageBlockSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         DexInstallScheduler.schedule(ID, name(), stage = DexInstallScheduler.Stage.WARMUP) {

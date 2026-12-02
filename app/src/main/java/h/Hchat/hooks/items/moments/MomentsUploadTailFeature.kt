@@ -17,9 +17,9 @@ class MomentsUploadTailFeature : BaseFeature() {
 
     override fun name(): String = "朋友圈上传尾巴"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MomentsUploadTailSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MomentsUploadTailSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = MomentsUploadTailHooker(context, ::logError)

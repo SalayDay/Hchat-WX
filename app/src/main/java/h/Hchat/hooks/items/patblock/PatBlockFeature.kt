@@ -21,9 +21,9 @@ class PatBlockFeature : BaseFeature() {
 
     override fun name(): String = "禁止拍一拍"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(PatBlockSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        PatBlockSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = PatBlockHooker(context, ::logFeatureError)

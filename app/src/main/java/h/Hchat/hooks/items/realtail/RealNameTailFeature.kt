@@ -18,10 +18,10 @@ class RealNameTailFeature : BaseFeature() {
 
     override fun name(): String = "实名尾字"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(RealNameTailSettingsProvider())
-        registerSettingsProvider(GroupNicknameColorSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        RealNameTailSettingsProvider(),
+        GroupNicknameColorSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         val localStore = RealNameTailStore(context.hostContext())

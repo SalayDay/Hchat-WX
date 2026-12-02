@@ -9,9 +9,10 @@ class ConversationGroupFeature : BaseFeature() {
 
     override fun name(): String = "聊天分组"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(ConversationGroupSettingsProvider())
-    }
+    override fun isEnabled(context: FeatureContext): Boolean = ConversationGroupStore.isEnabled(context.hostContext())
+
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(ConversationGroupSettingsProvider())
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         val generation = ConversationGroupRuntime.beginInstall()

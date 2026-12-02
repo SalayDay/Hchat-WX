@@ -37,9 +37,9 @@ class QuickMomentsFeature : BaseFeature() {
 
     override fun name(): String = "快捷查看朋友圈"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(QuickMomentsSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        QuickMomentsSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = QuickMomentsMenuRuntime(context, ::logFeatureError)

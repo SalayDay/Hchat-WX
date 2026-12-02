@@ -28,9 +28,9 @@ class QuoteDeleteClearFeature : BaseFeature() {
 
     override fun name(): String = "删除键清引用"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(QuoteDeleteClearSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        QuoteDeleteClearSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = QuoteDeleteClearRuntime(context, ::logFeatureError)

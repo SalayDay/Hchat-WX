@@ -25,9 +25,9 @@ class AutoTransferFeature : BaseFeature() {
 
     override fun name(): String = "自动收款"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(AutoTransferSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        AutoTransferSettingsProvider()
+    )
 
     @Throws(Throwable::class)
     override fun onFeatureInstall(context: FeatureContext) {

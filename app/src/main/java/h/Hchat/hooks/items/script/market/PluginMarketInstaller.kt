@@ -4,7 +4,11 @@ import android.content.Context
 import android.system.Os
 import android.util.Base64
 import h.Hchat.hooks.api.core.WeChatApis
-import h.Hchat.hooks.items.script.ScriptPluginRuntime
+import h.Hchat.hooks.items.script.ScriptPluginSettings
+import h.Hchat.hooks.items.script.ScriptPluginTransactionCoordinator
+import h.Hchat.hooks.items.script.legacy.LegacyHostProcessState
+import h.Hchat.hooks.items.script.storage.ScriptPluginStorage
+import h.Hchat.preferences.HchatStorage
 import h.Hchat.utils.HLog
 import java.io.File
 import java.io.FileInputStream
@@ -38,32 +42,36 @@ object PluginMarketInstaller {
         releaseNotes: String = "",
         extraFiles: List<PluginMarketFile> = emptyList()
     ): Result<PluginMarketUploadPackage> = runCatching {
-        val plugin = ScriptPluginRuntime.listPlugins(context).firstOrNull { it.id == pluginId }
+        val plugin = ScriptPluginStorage.listPlugins(context).firstOrNull { it.id == pluginId }
             ?: error("未找到本地插件: $pluginId")
+        val pluginDir = plugin.dir
         val files = ArrayList<PluginMarketFile>()
-        files += requireNotNull(readLocalFile(plugin.dir, MAIN_FILE, required = true))
-        readLocalSnapshot(plugin.dir)?.let(files::add)
-        readLocalFile(plugin.dir, INFO_FILE, required = false)?.let(files::add)
-        val readme = File(plugin.dir, README_FILE).takeIf { it.isFile }
-            ?: File(plugin.dir, "readme.md").takeIf { it.isFile }
+        files += requireNotNull(readLocalFile(pluginDir, MAIN_FILE, required = true))
+        readLocalSnapshot(pluginDir)?.let(files::add)
+        readLocalFile(pluginDir, INFO_FILE, required = false)?.let(files::add)
+        val readme = File(pluginDir, README_FILE).takeIf { it.isFile }
+            ?: File(pluginDir, "readme.md").takeIf { it.isFile }
         readme?.let {
-            files += requireNotNull(readLocalFile(plugin.dir, it.name, required = true, outputName = README_FILE))
+            files += requireNotNull(readLocalFile(pluginDir, it.name, required = true, outputName = README_FILE))
         }
         files += extraFiles
         validateFiles(files, requireMain = true)
         val marketName = remoteName?.trim().takeUnless { it.isNullOrBlank() } ?: plugin.name
-        require(plugin.id.length <= 128) { "本地插件目录名不能超过 128 个字符" }
+        require(pluginId.length <= 128) { "本地插件目录名不能超过 128 个字符" }
         require(marketName.length <= 100) { "上传插件名不能超过 100 个字符" }
-        require(plugin.author.length <= 100) { "插件作者不能超过 100 个字符" }
-        require(plugin.version.length <= 64) { "插件版本不能超过 64 个字符" }
+        val author = plugin.author
+        val version = plugin.version
+        val updateTime = plugin.updateTime
+        require(author.length <= 100) { "插件作者不能超过 100 个字符" }
+        require(version.length <= 64) { "插件版本不能超过 64 个字符" }
         require(releaseNotes.length <= 500) { "更新说明不能超过 500 个字符" }
         val uploader = currentUploaderIdentity()
         PluginMarketUploadPackage(
-            localPluginId = plugin.id,
+            localPluginId = pluginId,
             name = marketName,
-            author = plugin.author,
-            version = plugin.version,
-            updateTime = plugin.updateTime,
+            author = author,
+            version = version,
+            updateTime = updateTime,
             releaseNotes = releaseNotes.trim(),
             uploaderWxId = uploader.wxId,
             uploaderWeChatId = uploader.weChatId,
@@ -73,6 +81,7 @@ object PluginMarketInstaller {
     }
 
     private fun currentUploaderIdentity(): UploaderIdentity {
+        check(LegacyHostProcessState.isWeChatHostProcess()) { "请在微信内上传本地插件" }
         val account = WeChatApis.account() ?: error("当前微信账号资料尚未就绪，请重启微信后重试")
         val wxId = account.selfWxId().trim()
         require(wxId.isNotBlank()) { "无法读取当前账号 wxid，请重启微信后重试" }
@@ -100,20 +109,33 @@ object PluginMarketInstaller {
         val remoteId = plugin.remotePluginId.trim()
         require(remoteId.isNotBlank()) { "远程插件 ID 不能为空" }
         validateFiles(plugin.files, requireMain = true, requireHashes = true)
-        val root = ScriptPluginRuntime.ensureDirs(context).canonicalFile
         val targetId = safePluginId(localPluginId ?: defaultLocalPluginId(plugin))
         require(targetId.isNotBlank()) { "无法生成本地插件目录名" }
+        ScriptPluginTransactionCoordinator.withPluginLocks(context, listOf(targetId)) {
+            installFiles(context, plugin, targetId, safePluginId(remoteId), overwrite, localPluginId == null)
+        }
+    }.onFailure { ScriptPluginStorage.logFailure("Hchat:PluginMarket", "插件安装失败: ${plugin.remotePluginId}", it) }
+
+    private fun installFiles(
+        context: Context,
+        plugin: PluginMarketPlugin,
+        targetId: String,
+        legacyId: String,
+        overwrite: Boolean,
+        allowLegacyMigration: Boolean
+    ): PluginMarketInstallResult {
+        val root = ScriptPluginStorage.ensureDirs(context).canonicalFile
         val requestedTarget = File(root, targetId).absoluteFile
         val target = requestedTarget.canonicalFile
         require(target.parentFile == root && requestedTarget == target) {
             "插件安装目录不在脚本插件根目录内"
         }
         if (target.exists() && !target.isDirectory) error("插件目标不是目录: $targetId")
-        val legacyId = safePluginId(remoteId)
-        val legacyTarget = File(root, legacyId).canonicalFile
+        val legacyTarget = File(root, legacyId).absoluteFile
         val currentTarget = if (
-            localPluginId == null && targetId != legacyId && !target.exists() && legacyTarget.isDirectory
+            allowLegacyMigration && targetId != legacyId && !target.exists() && legacyTarget.isDirectory
         ) {
+            require(legacyTarget.canonicalFile == legacyTarget) { "旧插件安装目录不是普通目录" }
             legacyTarget
         } else {
             target
@@ -130,9 +152,12 @@ object PluginMarketInstaller {
         deleteTreeIfExists(staging)
         deleteTreeIfExists(backup)
         var movedOld = false
-        var installed = false
-        var disabled = false
-        val wasEnabled = existed && ScriptPluginRuntime.isPluginEnabled(context, currentId)
+        var flagsTouched = false
+        val prefs = HchatStorage.preferences(context, ScriptPluginSettings.PREFS_NAME)
+        val enabledKeys = listOf(targetId, currentId).distinct().map(ScriptPluginSettings::pluginEnableKey)
+        val previousFlags = enabledKeys.associateWith { key ->
+            if (prefs.contains(key)) prefs.getBoolean(key, false) else null
+        }
         try {
             check(staging.mkdirs()) { "创建插件暂存目录失败" }
             if (existed) copyTree(currentTarget, prepared) else check(prepared.mkdirs()) { "创建插件目录失败" }
@@ -147,32 +172,29 @@ object PluginMarketInstaller {
                 writeBytesAtomically(destination, file.decodedBytes())
             }
             ensureSecureTree(prepared)
-            ScriptPluginRuntime.setPluginEnabled(context, targetId, false).getOrThrow()
-            if (currentId != targetId) {
-                ScriptPluginRuntime.setPluginEnabled(context, currentId, false).getOrThrow()
-            }
-            disabled = true
+            val editor = prefs.edit()
+            enabledKeys.forEach { editor.putBoolean(it, false) }
+            flagsTouched = true
+            check(editor.commit()) { "写入插件默认禁用状态失败" }
             if (currentTarget.exists()) {
                 check(currentTarget.renameTo(backup)) { "备份旧插件目录失败" }
                 movedOld = true
             }
             check(prepared.renameTo(target)) { "安装插件目录失败" }
-            installed = true
-            ScriptPluginRuntime.refreshPluginObserver(context, targetId)
-            if (currentId != targetId) ScriptPluginRuntime.refreshPluginObserver(context, currentId)
             runCatching { deleteTreeIfExists(backup) }.onFailure { error ->
                 HLog.e("$TAG 清理插件安装备份失败: ${backup.absolutePath}", error)
             }
-            PluginMarketInstallResult(targetId, target.absolutePath, existed)
+            return PluginMarketInstallResult(targetId, target.absolutePath, existed)
         } catch (error: Throwable) {
-            if (disabled) runCatching { ScriptPluginRuntime.setPluginEnabled(context, targetId, false) }
-            if (installed && target.exists()) runCatching { deleteTreeIfExists(target) }
             val restored = !movedOld || (backup.exists() && backup.renameTo(currentTarget))
-            if (restored) {
-                if (movedOld) runCatching { ScriptPluginRuntime.refreshPluginObserver(context, currentId) }
-                if (disabled && wasEnabled) {
-                    runCatching { ScriptPluginRuntime.setPluginEnabled(context, currentId, true) }
-                }
+            if (restored && flagsTouched) {
+                runCatching {
+                    val editor = prefs.edit()
+                    previousFlags.forEach { (key, value) ->
+                        if (value == null) editor.remove(key) else editor.putBoolean(key, value)
+                    }
+                    check(editor.commit()) { "恢复插件启用状态失败" }
+                }.onFailure { rollbackError -> if (rollbackError !== error) error.addSuppressed(rollbackError) }
             }
             if (!restored) {
                 throw IllegalStateException(
@@ -224,7 +246,7 @@ object PluginMarketInstaller {
     }
 
     fun existingLocalPluginId(context: Context, plugin: PluginMarketPlugin): String? {
-        val root = ScriptPluginRuntime.scriptDir(context)
+        val root = ScriptPluginStorage.scriptDir(context)
         val preferred = defaultLocalPluginId(plugin)
         if (File(root, preferred).isDirectory) return preferred
         val legacy = safePluginId(plugin.remotePluginId)

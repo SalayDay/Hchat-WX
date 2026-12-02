@@ -19,11 +19,12 @@ class SettingsFeature : Feature {
 
     override fun name(): String = "设置入口"
 
+    override fun settingsProviders(): List<FeatureSettingsProvider> = listOf(
+        SettingsEntryProvider(), PluginAgentEntryProvider(), CrashReportSettingsProvider()
+    )
+
     @Throws(Throwable::class)
     override fun onInit(context: FeatureContext) {
-        context.uiRegistry().registerProvider(SettingsEntryProvider())
-        context.uiRegistry().registerProvider(PluginAgentEntryProvider())
-        context.uiRegistry().registerProvider(CrashReportSettingsProvider())
     }
 
     @Throws(Throwable::class)

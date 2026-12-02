@@ -39,9 +39,9 @@ class SelectedMessagesFeature : BaseFeature() {
 
     override fun name(): String = "群发助手"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(SelectedMessagesSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        SelectedMessagesSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = SelectedMessagesHooker(context, ::logFeatureError).also { it.attach() }

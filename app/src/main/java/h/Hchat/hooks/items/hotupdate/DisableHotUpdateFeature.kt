@@ -19,9 +19,9 @@ class DisableHotUpdateFeature : BaseFeature() {
 
     override fun name(): String = "屏蔽热更新"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(DisableHotUpdateSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        DisableHotUpdateSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         if (!isEnabled(context.hostContext())) return

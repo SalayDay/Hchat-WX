@@ -68,10 +68,19 @@ class CustomBottomBarFeature : BaseFeature() {
 
     override fun name(): String = "自定义底栏"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(CustomBottomBarSettingsProvider())
-        registerSettingsProvider(FloatingBottomBarSettingsProvider())
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        CustomBottomBarSettingsProvider(), FloatingBottomBarSettingsProvider()
+    )
+
+    override fun isEnabled(context: FeatureContext): Boolean {
+        val native = h.Hchat.preferences.HchatStorage.preferences(context.hostContext(), CustomBottomBarSettings.PREFS_NAME)
+        val floating = h.Hchat.preferences.HchatStorage.preferences(context.hostContext(), FloatingBottomBarSettings.PREFS_NAME)
+        return native.getBoolean(CustomBottomBarSettings.KEY_ENABLE, CustomBottomBarSettings.DEFAULT_ENABLE) ||
+            (floating.getBoolean(FloatingBottomBarSettings.KEY_ENABLE, FloatingBottomBarSettings.DEFAULT_ENABLE) &&
+                floating.getString(FloatingBottomBarSettings.KEY_STYLE, FloatingBottomBarSettings.LEGACY_STYLE_FLOATING) ==
+                FloatingBottomBarSettings.LEGACY_STYLE_FLOATING)
     }
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = obtainRuntime(context)

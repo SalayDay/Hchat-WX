@@ -1,6 +1,7 @@
 package h.Hchat.hooks.items.messagetextcolor
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
@@ -40,9 +41,9 @@ class MessageTextColorFeature : BaseFeature() {
 
     override fun name(): String = "消息文本颜色"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MessageTextColorSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MessageTextColorSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         renderer = MessageTextColorRenderer(context)
@@ -60,6 +61,13 @@ private class MessageTextColorRenderer(
     private val context: FeatureContext
 ) {
     private val prefs = HchatStorage.preferences(context.hostContext(), MessageTextColorSettings.PREFS_NAME)
+    @Volatile private var settings = TextColorSettings(false, null, null, null, null)
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key in COLOR_SETTING_KEYS) refreshSettings()
+    }
+    private val members = MessageBindingMembers()
+    private val holderRootFieldMisses = ConcurrentHashMap.newKeySet<Class<*>>()
+    private val nativeMessageClasses = ConcurrentHashMap<Class<*>, Boolean>()
     private val methodPrefs = DexMethodCache.prefs(context.hostContext(), "Hchat_message_text_color_method_cache")
     private val itemMethodCache = ConcurrentHashMap<Class<*>, Method>()
     private val itemListFieldCache = ConcurrentHashMap<Class<*>, Field>()
@@ -68,12 +76,7 @@ private class MessageTextColorRenderer(
         Collections.synchronizedMap(WeakHashMap<View, AppliedBindingState>())
     private val nativeMessageCache =
         Collections.synchronizedMap(WeakHashMap<Any, WeakReference<Any>>())
-    private val colorSpecCache = ConcurrentHashMap<String, ColorSpec>()
     private val neatViewClassCache = ConcurrentHashMap<Class<*>, Boolean>()
-    private val neatMethodCache = ConcurrentHashMap<String, Method>()
-    private val neatMethodMissCache = ConcurrentHashMap.newKeySet<String>()
-    private val neatFieldCache = ConcurrentHashMap<Class<*>, Field>()
-    private val neatFieldMissCache = ConcurrentHashMap.newKeySet<Class<*>>()
     private val messageBodyViewId by lazy {
         context.hostContext().resources.getIdentifier(MESSAGE_BODY_VIEW_RESOURCE, "id", HOST_PACKAGE)
     }
@@ -87,6 +90,22 @@ private class MessageTextColorRenderer(
         }
     }
     @Volatile private var adapterBindInstalled = false
+
+    init {
+        prefs.registerOnSharedPreferenceChangeListener(settingsListener)
+        refreshSettings()
+    }
+
+    @Synchronized
+    private fun refreshSettings() {
+        settings = TextColorSettings(
+            prefs.getBoolean(MessageTextColorSettings.KEY_ENABLE, MessageTextColorSettings.DEFAULT_ENABLE),
+            readColorSpec(MessageTextColorSettings.KEY_LEFT_LIGHT_COLOR, MessageTextColorSettings.DEFAULT_LEFT_LIGHT_COLOR),
+            readColorSpec(MessageTextColorSettings.KEY_RIGHT_LIGHT_COLOR, MessageTextColorSettings.DEFAULT_RIGHT_LIGHT_COLOR),
+            readColorSpec(MessageTextColorSettings.KEY_LEFT_DARK_COLOR, MessageTextColorSettings.DEFAULT_LEFT_DARK_COLOR),
+            readColorSpec(MessageTextColorSettings.KEY_RIGHT_DARK_COLOR, MessageTextColorSettings.DEFAULT_RIGHT_DARK_COLOR)
+        )
+    }
 
     @Synchronized
     fun install(): Boolean {
@@ -108,20 +127,21 @@ private class MessageTextColorRenderer(
     private class MessageBindHooker(private val runtime: MessageTextColorRenderer) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
             val result = chain.proceed()
-            runtime.applyTextColor(chain.thisObject, chain.args.toTypedArray())
+            runtime.applyTextColor(chain.thisObject, chain.args)
             return result
         }
     }
 
-    private fun applyTextColor(owner: Any?, args: Array<Any?>) {
+    private fun applyTextColor(owner: Any?, args: List<Any?>) {
         if (args.size < 2) return
         // 关闭状态下：只有当确实有行应用过样式（需要还原）时才继续，
         // 否则直接退出，避免每条消息都做一次 findRootView 反射。
-        if (!isEnabled() && appliedBindingStates.isEmpty()) return
+        val settings = settings
+        if (!settings.enabled && appliedBindingStates.isEmpty()) return
         val holder = args[0] ?: return
         val position = args[1] as? Int ?: return
         val root = findRootView(holder) ?: return
-        if (!isEnabled()) {
+        if (!settings.enabled) {
             clearBinding(root)
             return
         }
@@ -144,7 +164,7 @@ private class MessageTextColorRenderer(
             clearBinding(root)
             return
         }
-        val spec = colorSpec(outgoing = message.isOutgoing(), darkMode = isDarkMode(root.context))
+        val spec = settings.colorSpec(outgoing = message.isOutgoing(), darkMode = isDarkMode(root.context))
             ?: run {
                 clearBinding(root)
                 return
@@ -231,7 +251,7 @@ private class MessageTextColorRenderer(
 
     private fun renderedText(view: View, textView: TextView): CharSequence {
         if (isMessageNeatTextView(view)) {
-            invokeNeatMethod(view, "a")
+            members.invokeCompatible(view, "a")
                 ?.let { it as? CharSequence }
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { return it }
@@ -351,25 +371,9 @@ private class MessageTextColorRenderer(
         if (view !== textView) view.invalidate()
     }
 
-    private fun colorSpec(outgoing: Boolean, darkMode: Boolean): ColorSpec? {
-        val key = when {
-            outgoing && darkMode -> MessageTextColorSettings.KEY_RIGHT_DARK_COLOR
-            outgoing -> MessageTextColorSettings.KEY_RIGHT_LIGHT_COLOR
-            darkMode -> MessageTextColorSettings.KEY_LEFT_DARK_COLOR
-            else -> MessageTextColorSettings.KEY_LEFT_LIGHT_COLOR
-        }
-        val fallback = when {
-            outgoing && darkMode -> MessageTextColorSettings.DEFAULT_RIGHT_DARK_COLOR
-            outgoing -> MessageTextColorSettings.DEFAULT_RIGHT_LIGHT_COLOR
-            darkMode -> MessageTextColorSettings.DEFAULT_LEFT_DARK_COLOR
-            else -> MessageTextColorSettings.DEFAULT_LEFT_LIGHT_COLOR
-        }
+    private fun readColorSpec(key: String, fallback: String): ColorSpec? {
         val raw = prefs.getString(key, fallback) ?: fallback
-        val cacheKey = "$key|$raw"
-        colorSpecCache[cacheKey]?.let { return it }
-        val parsed = parseColorSpec(raw) ?: parseColorSpec(fallback)
-        parsed?.let { colorSpecCache[cacheKey] = it }
-        return parsed
+        return parseColorSpec(raw) ?: parseColorSpec(fallback)
     }
 
     private fun parseColorSpec(value: String): ColorSpec? {
@@ -473,7 +477,7 @@ private class MessageTextColorRenderer(
 
     private fun targetTextView(view: View): TextView? {
         if (isMessageNeatTextView(view)) {
-            return invokeNeatMethod(view, "getWrappedTextView") as? TextView
+            return members.invokeCompatible(view, "getWrappedTextView") as? TextView
                 ?: view as? TextView
         }
         return view as? TextView
@@ -546,7 +550,7 @@ private class MessageTextColorRenderer(
     private fun isVisibleMessageBodyText(text: String, textView: TextView): Boolean {
         if (text.isBlank()) return false
         if (text.length > 1200) return false
-        if (text.matches(Regex("""\d{1,2}:\d{2}"""))) return false
+        if (TIME_TEXT_PATTERN.matches(text)) return false
         if (text == "已读" || text == "未读") return false
         val width = textView.width.takeIf { it > 0 } ?: textView.measuredWidth
         val height = textView.height.takeIf { it > 0 } ?: textView.measuredHeight
@@ -573,7 +577,7 @@ private class MessageTextColorRenderer(
 
     private fun neatText(view: View, textView: TextView): String {
         if (isMessageNeatTextView(view)) {
-            invokeNeatMethod(view, "a")
+            members.invokeCompatible(view, "a")
                 ?.let { it as? CharSequence }
                 ?.toString()
                 ?.takeIf { it.isNotBlank() }
@@ -590,32 +594,8 @@ private class MessageTextColorRenderer(
         return textView.text?.toString().orEmpty()
     }
 
-    private fun invokeNeatMethod(view: View, name: String, vararg args: Any?): Any? {
-        val key = "${view.javaClass.name}#$name"
-        val method = neatMethodCache[key] ?: run {
-            if (neatMethodMissCache.contains(key)) return null
-            KavaReflector.findCompatibleMethod(view.javaClass, name, *args)?.also {
-                neatMethodCache.putIfAbsent(key, it)
-            } ?: run {
-                neatMethodMissCache.add(key)
-                return null
-            }
-        }
-        return KavaReflector.invoke(method, view, *args)
-    }
-
     private fun readNeatTextField(view: View): CharSequence? {
-        val clazz = view.javaClass
-        val field = neatFieldCache[clazz] ?: run {
-            if (neatFieldMissCache.contains(clazz)) return null
-            KavaReflector.findFieldRecursive(clazz, "x")?.also {
-                neatFieldCache.putIfAbsent(clazz, it)
-            } ?: run {
-                neatFieldMissCache.add(clazz)
-                return null
-            }
-        }
-        return KavaReflector.readField(field, view) as? CharSequence
+        return KavaReflector.readField(members.recursiveField(view.javaClass, "x"), view) as? CharSequence
     }
 
     private fun messageTextCandidates(message: WeChatMessage): List<TextCandidate> {
@@ -772,14 +752,14 @@ private class MessageTextColorRenderer(
 
     private fun setTargetTextColor(view: View, textView: TextView, color: Int) {
         if (isMessageNeatTextView(view)) {
-            invokeNeatMethod(view, "setTextColor", color)
+            members.invokeCompatible(view, "setTextColor", color)
         }
         textView.setTextColor(color)
     }
 
     private fun setTargetTextColors(view: View, textView: TextView, colors: ColorStateList) {
         if (isMessageNeatTextView(view)) {
-            invokeNeatMethod(view, "setTextColor", colors.defaultColor)
+            members.invokeCompatible(view, "setTextColor", colors.defaultColor)
         }
         textView.setTextColor(colors)
     }
@@ -787,7 +767,7 @@ private class MessageTextColorRenderer(
     private fun setTargetLinkTextColor(view: View, textView: TextView, color: Int) {
         textView.setLinkTextColor(color)
         if (isMessageNeatTextView(view)) {
-            invokeNeatMethod(view, "setLinkTextColor", color)
+            members.invokeCompatible(view, "setLinkTextColor", color)
         }
     }
 
@@ -799,12 +779,8 @@ private class MessageTextColorRenderer(
     ) {
         textView.setLinkTextColor(colors)
         if (isMessageNeatTextView(view)) {
-            invokeNeatMethod(view, "setLinkTextColor", currentColor)
+            members.invokeCompatible(view, "setLinkTextColor", currentColor)
         }
-    }
-
-    private fun isEnabled(): Boolean {
-        return prefs.getBoolean(MessageTextColorSettings.KEY_ENABLE, MessageTextColorSettings.DEFAULT_ENABLE)
     }
 
     private fun isDarkMode(context: Context): Boolean {
@@ -872,12 +848,13 @@ private class MessageTextColorRenderer(
     }
 
     private fun findRootView(holder: Any): View? {
-        (KavaReflector.readField(holder, "itemView") as? View)?.let { return it }
+        (members.readField(holder, "itemView") as? View)?.let { return it }
         return KavaReflector.readField(findRootField(holder.javaClass), holder) as? View
     }
 
     private fun findRootField(clazz: Class<*>): Field? {
         holderRootFieldCache[clazz]?.let { return it }
+        if (clazz in holderRootFieldMisses) return null
         var current: Class<*>? = clazz
         while (current != null && current != Any::class.java) {
             val field = KavaReflector.declaredFields(current).firstOrNull {
@@ -889,6 +866,7 @@ private class MessageTextColorRenderer(
             }
             current = current.superclass
         }
+        holderRootFieldMisses += clazz
         return null
     }
 
@@ -1027,13 +1005,14 @@ private class MessageTextColorRenderer(
     }
 
     private fun isLikelyNativeMessage(value: Any): Boolean {
-        val className = value.javaClass.name
-        return className.startsWith("com.tencent.mm.storage.") ||
-            KavaReflector.declaredMethods(value.javaClass).any { method ->
-                method.parameterTypes.isEmpty() &&
+        return nativeMessageClasses.computeIfAbsent(value.javaClass) { clazz ->
+            clazz.name.startsWith("com.tencent.mm.storage.") ||
+                KavaReflector.declaredMethods(clazz).any { method ->
                     (method.name == "getMsgId" || method.name == "getMsgID") &&
-                    (method.returnType == java.lang.Long.TYPE || method.returnType == java.lang.Long::class.java)
-            }
+                        method.parameterTypes.isEmpty() &&
+                        (method.returnType == java.lang.Long.TYPE || method.returnType == java.lang.Long::class.java)
+                }
+        }
     }
 
     private fun messageFromNative(nativeMessage: Any?, talker: String, msgId: Long): WeChatMessage? {
@@ -1064,28 +1043,26 @@ private class MessageTextColorRenderer(
     }
 
     private fun nativeMessageContent(source: Any): String {
-        (KavaReflector.readField(source, "field_content") as? String)
+        (members.readField(source, "field_content") as? String)
             ?.takeIf { it.isNotBlank() }
             ?.let { return it }
-        (KavaReflector.readField(source, "content") as? String)
+        (members.readField(source, "content") as? String)
             ?.takeIf { it.isNotBlank() }
             ?.let { return it }
-        return (KavaReflector.invoke(KavaReflector.findMethod(source.javaClass, "getContent"), source) as? String).orEmpty()
+        return (members.invokeGetter(source, "getContent") as? String).orEmpty()
     }
 
     private fun readMessageValue(source: Any, getter: String, fieldName: String, fallbackField: String): Any? {
-        KavaReflector.invoke(KavaReflector.findMethod(source.javaClass, getter), source)?.let { return it }
-        KavaReflector.readField(source, fieldName)?.let { return it }
-        return KavaReflector.readField(source, fallbackField)
+        return members.readValue(source, getter, fieldName, fallbackField)
     }
 
     private fun messageId(msg: Any): Long {
-        for (name in arrayOf("getMsgId", "getMsgID", "getId")) {
-            val value = KavaReflector.invoke(KavaReflector.findMethod(msg.javaClass, name), msg)
+        for (name in MESSAGE_ID_GETTERS) {
+            val value = members.invokeGetter(msg, name)
             parseLong(value)?.let { if (it > 0L) return it }
         }
-        for (name in arrayOf("field_msgId", "msgId", "msgID", "id")) {
-            val value = KavaReflector.readField(msg, name)
+        for (name in MESSAGE_ID_FIELDS) {
+            val value = members.readField(msg, name)
             parseLong(value)?.let { if (it > 0L) return it }
         }
         return 0L
@@ -1112,6 +1089,21 @@ private class MessageTextColorRenderer(
             .takeIf { it.isNotBlank() }
             ?.let { "$it|$CACHE_SCHEMA" }
             .orEmpty()
+    }
+
+    private data class TextColorSettings(
+        val enabled: Boolean,
+        val leftLight: ColorSpec?,
+        val rightLight: ColorSpec?,
+        val leftDark: ColorSpec?,
+        val rightDark: ColorSpec?
+    ) {
+        fun colorSpec(outgoing: Boolean, darkMode: Boolean): ColorSpec? = when {
+            outgoing && darkMode -> rightDark
+            outgoing -> rightLight
+            darkMode -> leftDark
+            else -> leftLight
+        }
     }
 
     private data class ColorSpec(val startColor: Int, val endColor: Int) {
@@ -1143,8 +1135,18 @@ private class MessageTextColorRenderer(
     private data class TextMatch(val target: TextTarget, val candidate: TextCandidate, val exact: Boolean)
 
     private companion object {
+        val TIME_TEXT_PATTERN = Regex("""\d{1,2}:\d{2}""")
         const val TAG = "[Hchat:MessageTextColor]"
         val ITEM_METHOD_NAMES = arrayOf("getItem", "K0")
+        val MESSAGE_ID_GETTERS = arrayOf("getMsgId", "getMsgID", "getId")
+        val MESSAGE_ID_FIELDS = arrayOf("field_msgId", "msgId", "msgID", "id")
+        val COLOR_SETTING_KEYS = setOf(
+            MessageTextColorSettings.KEY_ENABLE,
+            MessageTextColorSettings.KEY_LEFT_LIGHT_COLOR,
+            MessageTextColorSettings.KEY_RIGHT_LIGHT_COLOR,
+            MessageTextColorSettings.KEY_LEFT_DARK_COLOR,
+            MessageTextColorSettings.KEY_RIGHT_DARK_COLOR
+        )
         const val HOST_PACKAGE = "com.tencent.mm"
         const val MESSAGE_BODY_VIEW_RESOURCE = "bkl"
         const val VOIP_TEXT_VIEW_RESOURCE = "bs3"
@@ -1153,5 +1155,74 @@ private class MessageTextColorRenderer(
         const val CACHE_ADAPTER_BIND = "adapter_bind"
         const val MAX_SHADER_RETRIES = 2
         val CHAT_RECORD_TEXT_VIEW_RESOURCES = listOf("bjx", "bj2")
+    }
+}
+
+/** Caches resolved members, including misses, while reading values from the current bound object. */
+internal class MessageBindingMembers {
+    private class Lookup<T>(val member: T?)
+
+    private class ClassMembers {
+        val fields = ConcurrentHashMap<String, Lookup<Field>>()
+        val recursiveFields = ConcurrentHashMap<String, Lookup<Field>>()
+        val getters = ConcurrentHashMap<String, Lookup<Method>>()
+        val noArgMethods = ConcurrentHashMap<String, Lookup<Method>>()
+        val intMethods = ConcurrentHashMap<String, Lookup<Method>>()
+    }
+
+    private val byClass = ConcurrentHashMap<Class<*>, ClassMembers>()
+
+    private fun members(type: Class<*>): ClassMembers =
+        byClass[type] ?: byClass.computeIfAbsent(type) { ClassMembers() }
+
+    fun readValue(source: Any, getter: String, field: String, fallback: String): Any? =
+        invokeGetter(source, getter) ?: readField(source, field) ?: readField(source, fallback)
+
+    fun invokeGetter(source: Any, name: String): Any? {
+        val type = source.javaClass
+        val cache = members(type).getters
+        val lookup = cache[name] ?: cache.computeIfAbsent(name) { Lookup(KavaReflector.findMethod(type, it)) }
+        return KavaReflector.invoke(lookup.member, source)
+    }
+
+    fun readField(source: Any, name: String): Any? {
+        val type = source.javaClass
+        val cache = members(type).fields
+        val lookup = cache[name] ?: cache.computeIfAbsent(name) { Lookup(findFieldInHierarchy(type, it)) }
+        return KavaReflector.readField(lookup.member, source)
+    }
+
+    private fun findFieldInHierarchy(type: Class<*>, name: String): Field? {
+        var current: Class<*>? = type
+        while (current != null && current != Any::class.java) {
+            KavaReflector.findDeclaredField(current, name)?.let { return it }
+            current = current.superclass
+        }
+        return null
+    }
+
+    fun recursiveField(type: Class<*>, name: String): Field? {
+        val cache = members(type).recursiveFields
+        return (cache[name] ?: cache.computeIfAbsent(name) {
+            Lookup(KavaReflector.findFieldRecursive(type, it))
+        }).member
+    }
+
+    fun invokeCompatible(source: Any, name: String): Any? {
+        val type = source.javaClass
+        val cache = members(type).noArgMethods
+        val lookup = cache[name] ?: cache.computeIfAbsent(name) {
+            Lookup(KavaReflector.findCompatibleMethod(type, it))
+        }
+        return KavaReflector.invoke(lookup.member, source)
+    }
+
+    fun invokeCompatible(source: Any, name: String, value: Int): Any? {
+        val type = source.javaClass
+        val cache = members(type).intMethods
+        val lookup = cache[name] ?: cache.computeIfAbsent(name) {
+            Lookup(KavaReflector.findCompatibleMethod(type, it, value))
+        }
+        return KavaReflector.invoke(lookup.member, source, value)
     }
 }

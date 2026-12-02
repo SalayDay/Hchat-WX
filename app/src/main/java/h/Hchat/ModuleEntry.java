@@ -7,25 +7,26 @@ import android.os.Process;
 import androidx.annotation.NonNull;
 
 import h.Hchat.crash.CrashReportRuntime;
+import h.Hchat.crash.CrashReportSettings;
 import h.Hchat.dexkit.DexFinder;
 import h.Hchat.hooks.api.media.WeChatImageApi;
+import h.Hchat.hooks.api.core.WeChatApis;
+import h.Hchat.hooks.api.runtime.WeChatVersionApi;
 import h.Hchat.hooks.core.DexInstallScheduler;
 import h.Hchat.hooks.core.FeatureContext;
 import h.Hchat.hooks.core.FeatureManager;
 import h.Hchat.hooks.core.FeatureRegistry;
+import h.Hchat.hooks.core.FeatureStartupPolicy;
 import h.Hchat.hooks.core.HookRegistry;
 import h.Hchat.hooks.core.HostRuntime;
 import h.Hchat.hooks.core.ModuleRuntime;
-import h.Hchat.hooks.items.fakelocation.FakeLocationFeature;
 import h.Hchat.hooks.items.custombottombar.CustomBottomBarFeature;
 import h.Hchat.hooks.items.conversationtabs.ConversationTabsFeature;
+import h.Hchat.hooks.items.conversationtabs.ConversationTabsStore;
 import h.Hchat.hooks.items.hotupdate.DisableHotUpdateFeature;
-import h.Hchat.hooks.items.miniprogrambaselib.FakeMiniProgramBaseLibFeature;
-import h.Hchat.hooks.items.miniprogramsplashad.SkipGlobalMiniProgramSplashAdsFeature;
-import h.Hchat.hooks.items.miniprogramvideoad.SkipMiniProgramVideoAdsFeature;
 import h.Hchat.hooks.items.subscribe.RemoveSubscribeAdsFeature;
 import h.Hchat.hooks.items.floatingshortcut.FloatingShortcutRuntime;
-import h.Hchat.hooks.items.script.ScriptPluginRuntime;
+import h.Hchat.hooks.items.script.legacy.LegacyDispatchHooker;
 import h.Hchat.hooks.items.script.agent.CodexWebGuard;
 import h.Hchat.hooks.items.script.agent.ModuleResourceMenuFallback;
 import h.Hchat.hooks.items.script.agent.ScriptPluginAgentLocalReverseTools;
@@ -55,11 +56,8 @@ import io.github.libxposed.api.XposedModuleInterface;
  *
  * 启动流程：
  * 1. onPackageReady → 过滤目标包 + 目标进程
- * 2. 小程序子进程安装必要的缓存 Hook 和显式声明的小程序脚本插件
- * 3. 主进程在 Tinker attach 后优先安装自定义底栏 Hook
- * 4. Application.onCreate 后异步初始化完整模块
- *
- * 进程过滤：普通功能只在微信主进程加载；:appbrand* 使用独立的轻量运行时。
+ * 2. 单一 Tinker 生命周期入口处理需要早期配置的功能
+ * 3. Application.onCreate 后异步初始化主进程模块
  *
  * 入口直接消费原生 PackageReadyParam，宿主信息保存为不可变 HostRuntime；
  * 所有 Hook 都是独立的静态 Hooker，注册表只保存原生 HookHandle。
@@ -72,14 +70,8 @@ public class ModuleEntry extends XposedModule {
     private static final Object DEXKIT_CREATE_LOCK = new Object();
     private static final Map<String, DexKitBridge> DEXKIT_BRIDGES = new ConcurrentHashMap<>();
 
-    /**
-     * DexKit native 引擎的空闲回收窗口。
-     *
-     * 必须覆盖整个安装窗口：几十个功能的定位任务是串行跑的，失败重试退避为
-     * 1/3/6 秒，窗口过短会让引擎"释放—重扫—再释放"。重扫要把整包 dex 重新解析，
-     * 峰值内存比保持驻留更高，所以这里给 60 秒。
-     */
-    private static final long DEXKIT_IDLE_RELEASE_MS = 60_000L;
+    // Backstop for callers outside the startup/installation queue.
+    private static final long DEXKIT_IDLE_RELEASE_MS = 5_000L;
 
     /**
      * 创建后台初始化线程，统一降到后台优先级。
@@ -118,13 +110,14 @@ public class ModuleEntry extends XposedModule {
     public void onModuleLoaded(@NonNull XposedModuleInterface.ModuleLoadedParam loadedParam) {
         super.onModuleLoaded(loadedParam);
         processName = loadedParam.getProcessName();
-        ModuleRuntime.bind(this);
-        log(android.util.Log.INFO, TAG + " onModuleLoaded: " + processName);
     }
 
     @Override
     public void onPackageReady(@NonNull XposedModuleInterface.PackageReadyParam readyParam) {
         if (!isWeChatPackage(readyParam.getPackageName())) return;
+        // UI, chat, ads and DexFinder features are main-process-only. There are currently
+        // no explicitly approved cross-process Hchat hooks; reject :push/:tools/:appbrand*.
+        if (!readyParam.getPackageName().equals(processName) || !Process.is64Bit()) return;
         if (!packageInstalled.compareAndSet(false, true)) return;
         if (!readyParam.isFirstPackage()) {
             // 非首个包也只在当前进程安装一次；这里只记录，不用它做硬门禁，
@@ -139,8 +132,10 @@ public class ModuleEntry extends XposedModule {
                 readyParam.getApplicationInfo(),
                 readyParam.isFirstPackage());
         try {
+            ModuleRuntime.bind(this);
             initializePackage(runtime);
         } catch (Throwable failure) {
+            LegacyDispatchHooker.clearHost();
             HLog.e(TAG + " 进程入口安装失败: " + processName, failure);
         }
     }
@@ -153,28 +148,17 @@ public class ModuleEntry extends XposedModule {
             HLog.e(TAG + " 当前版本仅支持 ARM64 微信进程，跳过32位进程: " + runtime.getProcessName());
             return;
         }
+        LegacyDispatchHooker.bindHost(runtime);
 
-        // 热更新加载发生在 Tinker attach 阶段，必须早于普通功能初始化安装。
-        installHotUpdateEarlyHook(runtime);
-
-        // 平板模式需要在微信所有进程保持一致，避免升级/降级后登录态校验看到不同设备形态。
-        installTabletEarlyHook(runtime);
-
-        // 2. 子进程只安装明确需要的最小 Hook。
-        if (!isMainProcess(runtime)) {
-            if (isAppBrandProcess(runtime)) {
-                installAppBrandProcessHook(runtime);
-            }
-            return;
+        Method attach = findTinkerAttach(runtime.getClassLoader());
+        if (attach != null) {
+            HookRegistry.get().hook(attach, new EarlyAttachHooker(this, runtime));
         }
 
         // 3. Mars CDN 管理器可能早于模块 API 初始化创建，先按稳定类名捕获实例。
         WeChatImageApi.installMarsCdnManagerHook(
                 runtime.getClassLoader(),
                 message -> HLog.e("[Hchat:WechatApi] " + message));
-
-        // 底栏在 LauncherUI 首帧前创建，必须早于完整 DexKit 初始化安装 Hook。
-        installCustomBottomBarEarlyHook(runtime);
 
         // 4. Hook Application.onCreate，等 Application 完全初始化后再启动模块
         try {
@@ -195,97 +179,13 @@ public class ModuleEntry extends XposedModule {
         return packageName != null && packageName.startsWith(WECHAT_PKG);
     }
 
-    /**
-     * 判断是否为主进程。
-     * 微信主进程的 processName 等于 packageName。
-     */
-    private boolean isMainProcess(HostRuntime runtime) {
-        String process = runtime.getProcessName();
-        return process == null || process.isEmpty() || process.equals(runtime.getPackageName());
-    }
-
-    private boolean isAppBrandProcess(HostRuntime runtime) {
-        String process = runtime.getProcessName();
-        String packageName = runtime.getPackageName();
-        return process != null && packageName != null && process.startsWith(packageName + ":appbrand");
-    }
-
-    private void installAppBrandProcessHook(HostRuntime runtime) {
-        Method attach = findTinkerAttach(runtime.getClassLoader());
-        if (attach != null) {
-            try {
-                HookRegistry.get().hook(attach, new AppBrandAttachHooker(this, runtime));
-            } catch (Throwable failure) {
-                HLog.e(TAG + " 小程序进程早期入口安装失败: " + failure.getMessage(), failure);
-            }
-        } else {
-            HLog.e(TAG + " 小程序进程早期入口未找到: " + TINKER_APPLICATION + "#" + TINKER_ATTACH);
-        }
-        try {
-            HookRegistry.get().hook(requireMethod(Application.class, "onCreate"),
-                    new AppBrandApplicationHooker(this, runtime));
-        } catch (Throwable failure) {
-            HLog.e(TAG + " 小程序进程兜底入口安装失败: " + failure.getMessage(), failure);
-        }
-    }
-
-    private void installAppBrandProcessHook(Context context,
-                                            ClassLoader classLoader,
-                                            HostRuntime runtime,
-                                            boolean applicationReady) {
-        if (!TermsGate.INSTANCE.isAccepted(context)) return;
-        // 子进程也接入同一份日志存储；初始化只排队，不阻塞 attach 主线程。
-        HLog.initCapture(context);
-        boolean failed = false;
-        if (FakeMiniProgramBaseLibFeature.isEnabled(context)
-                && !FakeMiniProgramBaseLibFeature.installAppBrandProcessHook(context, classLoader)) {
-            failed = true;
-        }
-        if (SkipMiniProgramVideoAdsFeature.isEnabled(context)
-                && !SkipMiniProgramVideoAdsFeature.install(context, classLoader)) {
-            failed = true;
-        }
-        if (SkipGlobalMiniProgramSplashAdsFeature.isEnabled(context)) {
-            SkipGlobalMiniProgramSplashAdsFeature.scheduleAppBrandProcessHook(context, classLoader);
-        }
-        if (FakeLocationFeature.isEnabled(context)
-                && !FakeLocationFeature.installAppBrandProcessHook(context, classLoader)) {
-            failed = true;
-        }
-        if (applicationReady) {
-            ScriptPluginRuntime.installAppBrandProcess(
-                    context,
-                    classLoader,
-                    runtime.getProcessName()
-            );
-        }
-        if (failed && applicationReady) {
-            HLog.e(TAG + " 小程序进程Hook安装失败: " + runtime.getProcessName());
-        }
-    }
-
     // ============ 模块初始化 ============
-
-    private void installHotUpdateEarlyHook(HostRuntime runtime) {
-        Method attach = findTinkerAttach(runtime.getClassLoader());
-        if (attach == null) {
-            HLog.e(TAG + " 热更新早期入口未找到: " + TINKER_APPLICATION + "#" + TINKER_ATTACH);
-            return;
-        }
-        try {
-            HookRegistry.get().hook(attach, new HotUpdateAttachHooker(this, runtime));
-        } catch (Throwable failure) {
-            HLog.e(TAG + " 热更新早期入口安装失败: " + failure.getMessage(), failure);
-        }
-    }
 
     private void installHotUpdateForAttach(HostRuntime runtime,
                                            Context context,
                                            Object tinkerApplication,
                                            String stage) {
         try {
-            if (!TermsGate.INSTANCE.isAccepted(context)) return;
-            if (!DisableHotUpdateFeature.isEnabled(context)) return;
             if ("before".equals(stage)) {
                 DisableHotUpdateFeature.installEarly(context, runtime.getClassLoader());
                 return;
@@ -297,10 +197,7 @@ public class ModuleEntry extends XposedModule {
                         if (hostClassLoader == null) {
                             hostClassLoader = resolveHostClassLoader(context, runtime);
                         }
-                        NativeLibraryLoader nativeLibraryLoader = new NativeLibraryLoader();
-                        nativeLibraryLoader.loadDexKit(context, ModuleEntry.this.getClass().getClassLoader());
-                        DexKitBridge dexKit = createDexKitBridge(
-                                hostClassLoader, runtime.getApplicationInfo().sourceDir);
+                        DexKitBridge dexKit = createDexKitBridge(context, runtime.getApplicationInfo().sourceDir);
                         DisableHotUpdateFeature.install(context, hostClassLoader, dexKit);
                     } catch (Throwable failure) {
                         HLog.e(TAG + " 热更新后置安装失败: " + failure.getMessage(), failure);
@@ -314,32 +211,11 @@ public class ModuleEntry extends XposedModule {
         }
     }
 
-    private void installTabletEarlyHook(HostRuntime runtime) {
-        Method attach = findTinkerAttach(runtime.getClassLoader());
-        if (attach == null) {
-            HLog.e(TAG + " 平板模式早期入口未找到: " + TINKER_APPLICATION + "#" + TINKER_ATTACH);
-            return;
-        }
-        try {
-            HookRegistry.get().hook(attach, new TabletAttachHooker(this, runtime));
-        } catch (Throwable failure) {
-            HLog.e(TAG + " 平板模式早期入口安装失败: " + failure.getMessage(), failure);
-        }
-    }
-
-    private void installCustomBottomBarEarlyHook(HostRuntime runtime) {
-        Method attach = findTinkerAttach(runtime.getClassLoader());
-        if (attach == null) return;
-        try {
-            HookRegistry.get().hook(attach, new CustomBottomBarAttachHooker(this, runtime));
-        } catch (Throwable failure) {
-            HLog.e(TAG + " 自定义底栏早期入口安装失败: " + failure.getMessage(), failure);
-        }
-    }
-
     private void installCustomBottomBarEarly(Context context, ClassLoader classLoader) {
         try {
-            if (!TermsGate.INSTANCE.isAccepted(context)) return;
+            if (!TermsGate.INSTANCE.isAccepted(context) ||
+                    !FeatureStartupPolicy.legacyEnabled(context, CustomBottomBarFeature.ID) ||
+                    !FeatureStartupPolicy.customBottomBarEnabled(context)) return;
             CustomBottomBarFeature.installEarly(context, classLoader);
         } catch (Throwable failure) {
             HLog.e(TAG + " 自定义底栏早期Hook失败: " + failure.getMessage(), failure);
@@ -367,7 +243,8 @@ public class ModuleEntry extends XposedModule {
     private void installSubscribeAdsAfterStartup(Context context, HostRuntime runtime) {
         try {
             if (!TermsGate.INSTANCE.isAccepted(context)) return;
-            if (!RemoveSubscribeAdsFeature.isEnabled(context)) return;
+            if (!FeatureStartupPolicy.legacyEnabled(context, RemoveSubscribeAdsFeature.ID) ||
+                    !RemoveSubscribeAdsFeature.isEnabled(context)) return;
             final ClassLoader classLoader = resolveHostClassLoader(context, runtime);
             backgroundThread(() -> {
                 try {
@@ -378,44 +255,6 @@ public class ModuleEntry extends XposedModule {
             }, "Hchat-SubscribeAds").start();
         } catch (Throwable failure) {
             HLog.e(TAG + " 信息流广告安装线程启动失败: " + failure.getMessage(), failure);
-        }
-    }
-
-    private void installTabletHookForAttach(HostRuntime runtime,
-                                            Context context,
-                                            Object tinkerApplication,
-                                            String stage) {
-        try {
-            if (!TermsGate.INSTANCE.isAccepted(context)) return;
-            if (!WeChatTabletFeature.isEnabled(context)) return;
-            ClassLoader resolvedClassLoader = resolveTinkerClassLoader(tinkerApplication);
-            if (resolvedClassLoader == null) {
-                resolvedClassLoader = resolveHostClassLoader(context, runtime);
-            }
-            final ClassLoader hostClassLoader = resolvedClassLoader;
-            // 缓存安装不使用 DexKit，避免主线程等待后台预热持有的串行门。
-            if (WeChatTabletFeature.installCached(context, hostClassLoader)) return;
-            DexInstallScheduler.runDexKitTask(() -> {
-                if (WeChatTabletFeature.installCached(context, hostClassLoader)) return;
-                if (!"after".equals(stage)) {
-                    if (!DisableHotUpdateFeature.isEnabled(context)) return;
-                    NativeLibraryLoader nativeLibraryLoader = new NativeLibraryLoader();
-                    nativeLibraryLoader.loadDexKit(context, ModuleEntry.this.getClass().getClassLoader());
-                    DexKitBridge dexKit = createDexKitBridge(
-                            runtime.getClassLoader(), runtime.getApplicationInfo().sourceDir);
-                    WeChatTabletFeature.install(context, runtime.getClassLoader(), dexKit);
-                    return;
-                }
-                NativeLibraryLoader nativeLibraryLoader = new NativeLibraryLoader();
-                nativeLibraryLoader.loadDexKit(context, ModuleEntry.this.getClass().getClassLoader());
-                DexKitBridge dexKit = createDexKitBridge(
-                        hostClassLoader, runtime.getApplicationInfo().sourceDir);
-                WeChatTabletFeature.install(context, hostClassLoader, dexKit);
-            });
-        } catch (SecurityException security) {
-            throw security;
-        } catch (Throwable failure) {
-            HLog.e(TAG + " 平板模式早期Hook失败(" + stage + "): " + failure.getMessage(), failure);
         }
     }
 
@@ -430,9 +269,8 @@ public class ModuleEntry extends XposedModule {
             // 0. 尽早恢复日志存储（崩溃证据与看门狗面包屑仍依赖它），此时只是一次配置读取。
             HLog.initCapture(hostContext);
 
-            // 1. 加载 Native 库（DexKit）
+            // Existing direct script and audio JNI callers share the Silk library.
             NativeLibraryLoader nativeLibraryLoader = new NativeLibraryLoader();
-            nativeLibraryLoader.loadDexKit(hostContext, getClass().getClassLoader());
             nativeLibraryLoader.loadSilkCodec(hostContext, getClass().getClassLoader());
 
             // 2. 创建模块自身 Context
@@ -445,11 +283,8 @@ public class ModuleEntry extends XposedModule {
                 // 3. 初始化 DexKit。优先使用 Tinker 之后的运行时 ClassLoader。
                 String apkPath = runtime.getApplicationInfo().sourceDir;
                 ClassLoader hostClassLoader = resolveHostClassLoader(hostContext, runtime);
-                DexKitBridge dexKit = createDexKitBridge(hostClassLoader, apkPath);
+                DexKitBridge dexKit = createDexKitBridge(hostContext, apkPath);
                 DexFinder finder = new DexFinder(dexKit, hostClassLoader, hostContext);
-                WeChatImageApi.installMarsCdnManagerHook(
-                        finder.marsCdnManagerClass,
-                        message -> HLog.e("[Hchat:WechatApi] " + message));
 
                 // 4. 创建共享 DexKit 服务
                 DexBridgeHolder dexBridgeHolder = new DexBridgeHolder(
@@ -474,21 +309,17 @@ public class ModuleEntry extends XposedModule {
                 featureManager = FeatureRegistry.createDefaultManager();
                 featureManager.installAll(featureContext);
 
-                // 6.5 后台预热设置页 UI 依赖的 Compose/miuix 类：
-                // 设置页首次打开要在微信进程主线程加载几百个类，是「进设置页卡一下」
-                // 的主因之一；类加载线程安全，挪到后台低优先级线程做完，
-                // 用户首次进入时只剩组合计算本身。失败静默，不影响任何功能。
-                try {
-                    h.Hchat.ui.miuix.SettingsUiPrewarm.INSTANCE.prewarm(featureContext.hostClassLoader());
-                } catch (Throwable t) {
-                    HLog.e(TAG + " UI 类预热失败(忽略): " + t);
-                }
-
                 // codex 网页版保活：微信进程重启后把上次开着的服务自动拉回来
                 CodexWebGuard.INSTANCE.restore(hostContext);
 
-                // 7. 防崩兜底：微信 8.0.76 消息描述文本方法对 null 调 isEmpty() 崩溃（收到特殊小程序电商卡片消息触发）
-                installMsgDescTextFallback(finder);
+                // 7. 防崩兜底：微信 8.0.76 消息描述文本方法对 null 调 isEmpty() 崩溃
+                // （收到特殊小程序电商卡片消息触发）。只在该版本安装，避免在其它版本
+                // 把真实异常吞成空串；版本信息取不到时按原行为保守安装。
+                WeChatVersionApi version = WeChatApis.version();
+                String versionName = version != null ? version.versionName() : "";
+                if (versionName.isEmpty() || "8.0.76".equals(versionName)) {
+                    installMsgDescTextFallback(finder);
+                }
             });
 
         } catch (Throwable failure) {
@@ -557,23 +388,16 @@ public class ModuleEntry extends XposedModule {
         return lpClassLoader;
     }
 
-    private DexKitBridge createDexKitBridge(ClassLoader classLoader, String apkPath) {
+    private DexKitBridge createDexKitBridge(Context context, String apkPath) {
         synchronized (DEXKIT_CREATE_LOCK) {
-            String key = apkPath != null ? apkPath : "";
-            DexKitBridge cached = DEXKIT_BRIDGES.get(key);
+            DexKitBridge cached = DEXKIT_BRIDGES.get(apkPath);
             if (cached != null) return cached;
-            // 仅缓存轻量入口；实际查询才加载 dex，连续空闲后释放 native 分析资源。
-            //
-            // 空闲窗口取 60 秒，不是越小越好：
-            // - 释放后再次查询会重新走 nativeInitDexKit，把整包 dex 重新解析一遍，
-            //   峰值内存和耗时都比"保持驻留"更高；
-            // - 安装阶段要串行跑几十个定位任务，中间间隔（含 1/3/6 秒退避重试）很容易
-            //   超过 10 秒，10 秒窗口会造成"释放—重扫—再释放"的反复，内存曲线反而更抖；
-            // - 定位结果已落盘到 DexMethodCache / DexFinder 缓存，二次启动通常不再扫描，
-            //   所以 60 秒后释放不会带来后续重扫成本。
-            // 需要更激进的释放可以改这个常量，但不要低于安装窗口的量级。
-            DexKitBridge bridge = DexKitBridge.createManaged(apkPath, DEXKIT_IDLE_RELEASE_MS);
-            DEXKIT_BRIDGES.put(key, bridge);
+            Context application = context.getApplicationContext();
+            Context host = application != null ? application : context;
+            DexKitBridge bridge = DexKitBridge.createManagedWithLoader(apkPath, DEXKIT_IDLE_RELEASE_MS,
+                    () -> new NativeLibraryLoader().loadDexKit(host, ModuleEntry.class.getClassLoader()));
+            DEXKIT_BRIDGES.put(apkPath, bridge);
+            DexInstallScheduler.registerNativeRelease(bridge::releaseNativeIfIdle);
             return bridge;
         }
     }
@@ -622,35 +446,39 @@ public class ModuleEntry extends XposedModule {
         public Object intercept(XposedInterface.Chain chain) throws Throwable {
             Application app = (Application) chain.getThisObject();
             if (app == null) return chain.proceed();
-            if (TermsGate.INSTANCE.isAccepted(app)) {
-                CrashReportRuntime.prepare(app);
-            }
+            boolean crashEnabled = TermsGate.INSTANCE.isAccepted(app) && CrashReportSettings.INSTANCE.isEnabled(app);
+            if (crashEnabled) CrashReportRuntime.prepare(app);
             Object result;
             try {
                 result = chain.proceed();
             } catch (Throwable failure) {
                 // 原实现 after 仍会在宿主异常时执行；此时进程即将退出，
                 // 只补做崩溃采集与日志恢复的低风险部分，再原样抛出。
-                runAfter(app);
+                runAfter(app, crashEnabled);
                 throw failure;
             }
-            runAfter(app);
+            runAfter(app, crashEnabled);
             return result;
         }
 
-        private void runAfter(Application app) {
+        private void runAfter(Application app, boolean crashEnabled) {
             if (TermsGate.INSTANCE.isAccepted(app)) {
-                CrashReportRuntime.install(app, ModuleEntry.class.getClassLoader());
-                // 标签栏先捕获首页根视图，不能等待后台 DexKit 初始化后再挂载。
+                if (crashEnabled) CrashReportRuntime.install(app, ModuleEntry.class.getClassLoader());
+                // 标签栏必须在首页构建前挂到 MainUI 上；是否安装只看配置里有没有
+                // 已开启的账号，不依赖当前账号是否就绪，因此这里可以安全地提前判断。
                 try {
-                    ConversationTabsFeature.installEarly(
-                            owner.resolveHostClassLoader(app, runtime));
+                    if (ConversationTabsStore.INSTANCE.hasEnabledAccount(app)) {
+                        ConversationTabsFeature.installEarly(owner.resolveHostClassLoader(app, runtime));
+                    }
                 } catch (Throwable failure) {
                     HLog.e(TAG + " 标签分组早期安装失败", failure);
                 }
                 // 悬浮入口不依赖 DexKit，先注册生命周期，避免错过首个 Activity。
                 try {
-                    FloatingShortcutRuntime.INSTANCE.install(app);
+                    if (FloatingShortcutRuntime.INSTANCE.isEnabled(app) &&
+                            FeatureStartupPolicy.legacyEnabled(app, "floating_shortcut_menu")) {
+                        FloatingShortcutRuntime.INSTANCE.install(app);
+                    }
                 } catch (Throwable failure) {
                     HLog.e(TAG + " 悬浮快捷菜单早期安装失败", failure);
                 }
@@ -676,12 +504,12 @@ public class ModuleEntry extends XposedModule {
         }
     }
 
-    /** 小程序子进程：Tinker attach 后使用补丁后的 ClassLoader 安装轻量功能。 */
-    private static final class AppBrandAttachHooker implements XposedInterface.Hooker {
+    /** Tinker supplies the first usable host Context for early preference reads. */
+    private static final class EarlyAttachHooker implements XposedInterface.Hooker {
         private final ModuleEntry owner;
         private final HostRuntime runtime;
 
-        AppBrandAttachHooker(ModuleEntry owner, HostRuntime runtime) {
+        EarlyAttachHooker(ModuleEntry owner, HostRuntime runtime) {
             this.owner = owner;
             this.runtime = runtime;
         }
@@ -689,116 +517,19 @@ public class ModuleEntry extends XposedModule {
         @Override
         public Object intercept(XposedInterface.Chain chain) throws Throwable {
             Context context = (Context) chain.getArg(0);
-            Object tinkerApplication = chain.getThisObject();
+            if (context == null || !TermsGate.INSTANCE.isAccepted(context)) return chain.proceed();
+            boolean disableHotUpdate = FeatureStartupPolicy.legacyEnabled(context, DisableHotUpdateFeature.ID)
+                    && DisableHotUpdateFeature.isEnabled(context);
+            boolean tablet = FeatureStartupPolicy.legacyEnabled(context, WeChatTabletFeature.ID)
+                    && WeChatTabletFeature.isEnabled(context);
+            Object app = chain.getThisObject();
+            if (disableHotUpdate) owner.installHotUpdateForAttach(runtime, context, app, "before");
+            if (tablet) WeChatTabletFeature.installCached(context, runtime.getClassLoader());
             Object result = chain.proceed();
-            if (context == null) return result;
-            ClassLoader loader = owner.resolveTinkerClassLoader(tinkerApplication);
-            if (loader == null) {
-                loader = owner.resolveHostClassLoader(context, runtime);
-            }
-            owner.installAppBrandProcessHook(context, loader, runtime, false);
-            return result;
-        }
-    }
-
-    /** 小程序子进程兜底：Application.onCreate 之后补装。 */
-    private static final class AppBrandApplicationHooker implements XposedInterface.Hooker {
-        private final ModuleEntry owner;
-        private final HostRuntime runtime;
-
-        AppBrandApplicationHooker(ModuleEntry owner, HostRuntime runtime) {
-            this.owner = owner;
-            this.runtime = runtime;
-        }
-
-        @Override
-        public Object intercept(XposedInterface.Chain chain) throws Throwable {
-            Application app = (Application) chain.getThisObject();
-            Object result = chain.proceed();
-            if (app == null) return result;
-            ClassLoader loader = owner.resolveHostClassLoader(app, runtime);
-            owner.installAppBrandProcessHook(app, loader, runtime, true);
-            return result;
-        }
-    }
-
-    /** 屏蔽热更新：attach 前安装早期拦截，attach 后再定位并补齐。 */
-    private static final class HotUpdateAttachHooker implements XposedInterface.Hooker {
-        private final ModuleEntry owner;
-        private final HostRuntime runtime;
-
-        HotUpdateAttachHooker(ModuleEntry owner, HostRuntime runtime) {
-            this.owner = owner;
-            this.runtime = runtime;
-        }
-
-        @Override
-        public Object intercept(XposedInterface.Chain chain) throws Throwable {
-            Context context = (Context) chain.getArg(0);
-            Object tinkerApplication = chain.getThisObject();
-            if (context == null) return chain.proceed();
-            owner.installHotUpdateForAttach(runtime, context, tinkerApplication, "before");
-            Object result;
-            try {
-                result = chain.proceed();
-            } catch (Throwable failure) {
-                owner.installHotUpdateForAttach(runtime, context, tinkerApplication, "after");
-                throw failure;
-            }
-            owner.installHotUpdateForAttach(runtime, context, tinkerApplication, "after");
-            return result;
-        }
-    }
-
-    /** 平板模式：所有微信进程在 attach 前后都尝试按缓存或 DexKit 安装。 */
-    private static final class TabletAttachHooker implements XposedInterface.Hooker {
-        private final ModuleEntry owner;
-        private final HostRuntime runtime;
-
-        TabletAttachHooker(ModuleEntry owner, HostRuntime runtime) {
-            this.owner = owner;
-            this.runtime = runtime;
-        }
-
-        @Override
-        public Object intercept(XposedInterface.Chain chain) throws Throwable {
-            Context context = (Context) chain.getArg(0);
-            Object tinkerApplication = chain.getThisObject();
-            if (context == null) return chain.proceed();
-            owner.installTabletHookForAttach(runtime, context, tinkerApplication, "before");
-            Object result;
-            try {
-                result = chain.proceed();
-            } catch (Throwable failure) {
-                owner.installTabletHookForAttach(runtime, context, tinkerApplication, "after");
-                throw failure;
-            }
-            owner.installTabletHookForAttach(runtime, context, tinkerApplication, "after");
-            return result;
-        }
-    }
-
-    /** 自定义底栏：必须赶在 LauncherUI 首帧前安装。 */
-    private static final class CustomBottomBarAttachHooker implements XposedInterface.Hooker {
-        private final ModuleEntry owner;
-        private final HostRuntime runtime;
-
-        CustomBottomBarAttachHooker(ModuleEntry owner, HostRuntime runtime) {
-            this.owner = owner;
-            this.runtime = runtime;
-        }
-
-        @Override
-        public Object intercept(XposedInterface.Chain chain) throws Throwable {
-            Context context = (Context) chain.getArg(0);
-            Object tinkerApplication = chain.getThisObject();
-            Object result = chain.proceed();
-            if (context == null) return result;
-            ClassLoader classLoader = owner.resolveTinkerClassLoader(tinkerApplication);
-            if (classLoader == null) {
-                classLoader = owner.resolveHostClassLoader(context, runtime);
-            }
-            owner.installCustomBottomBarEarly(context, classLoader);
+            if (disableHotUpdate) owner.installHotUpdateForAttach(runtime, context, app, "after");
+            ClassLoader loader = owner.resolveHostClassLoader(context, runtime);
+            if (tablet) WeChatTabletFeature.installCached(context, loader);
+            owner.installCustomBottomBarEarly(context, loader);
             return result;
         }
     }

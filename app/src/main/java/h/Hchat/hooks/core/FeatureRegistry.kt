@@ -95,6 +95,7 @@ import h.Hchat.hooks.items.script.ScriptPluginFeature
 import h.Hchat.hooks.items.scheduledtask.ScheduledTaskFeature
 import h.Hchat.hooks.items.selectedmessages.SelectedMessagesFeature
 import h.Hchat.hooks.items.settings.SettingsFeature
+import h.Hchat.hooks.items.secretfriends.SecretFriendsFeature
 import h.Hchat.hooks.items.shortvideo.FinderMediaDownloadFeature
 import h.Hchat.hooks.items.sportstep.SportStepFeature
 import h.Hchat.hooks.items.statuslimit.StatusTextLimitFeature
@@ -107,6 +108,9 @@ import h.Hchat.hooks.items.theme.ChatImmersionFeature
 import h.Hchat.hooks.items.theme.GlobalBackgroundFeature
 import h.Hchat.hooks.items.theme.GlobalFontFeature
 import h.Hchat.hooks.items.theme.ThemePackFeature
+import h.Hchat.hooks.items.theme.GlobalAccentColorFeature
+import h.Hchat.hooks.items.homecard.HomeCardStyleFeature
+import h.Hchat.hooks.items.chatfooter.ChatFooterBeautifyFeature
 import h.Hchat.hooks.items.textvoice.TextVoiceFeature
 import h.Hchat.hooks.items.typingreport.TypingReportBlockFeature
 import h.Hchat.hooks.items.voiceforward.VoiceForwardFeature
@@ -183,7 +187,11 @@ object FeatureRegistry {
             .register(GlobalBackgroundFeature())
             .register(GlobalFontFeature())
             .register(ThemePackFeature())
+            .register(GlobalAccentColorFeature())
             .register(ChatImmersionFeature())
+            .register(HomeCardStyleFeature())
+            .register(ChatFooterBeautifyFeature())
+            .register(SecretFriendsFeature())
             .register(MessageTextColorFeature())
             .register(HomeTextColorFeature())
             .register(HideChatAvatarFeature())

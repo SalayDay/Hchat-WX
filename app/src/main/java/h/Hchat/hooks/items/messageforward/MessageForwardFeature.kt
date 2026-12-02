@@ -58,9 +58,9 @@ class MessageForwardFeature : BaseFeature() {
 
     override fun name(): String = "转发"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(MessageForwardSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        MessageForwardSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         val snsResolver = SnsForwardContentResolver(context, ::logFeatureError)

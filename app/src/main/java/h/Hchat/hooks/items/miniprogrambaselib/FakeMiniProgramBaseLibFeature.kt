@@ -23,9 +23,9 @@ class FakeMiniProgramBaseLibFeature : BaseFeature() {
 
     override fun name(): String = "兼容低版本小程序"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(FakeMiniProgramBaseLibSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        FakeMiniProgramBaseLibSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = MiniProgramCompatibilityRuntime(context, ::logFeatureError)

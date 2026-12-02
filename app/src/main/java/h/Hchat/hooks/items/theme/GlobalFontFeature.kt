@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.graphics.fonts.Font
 import android.graphics.fonts.FontFamily
 import android.os.Build
+import android.util.SparseArray
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
@@ -16,13 +17,12 @@ import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
-import h.Hchat.preferences.HotConfig
 import h.Hchat.utils.KavaReflector
+import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.WeakHashMap
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 全局字体与字重。
@@ -43,9 +43,12 @@ class GlobalFontFeature : BaseFeature() {
 
     override fun name(): String = "全局字体"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(GlobalFontSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(GlobalFontSettingsProvider())
+
+    override fun isEnabled(context: FeatureContext): Boolean = context.configStore().getBoolean(
+        ID, KEY_ENABLED, DEFAULT_ENABLED
+    )
+
 
     override fun onFeatureInstall(context: FeatureContext) {
         // 安装结果一律走 boot 缓冲：功能在启动期安装，而日志采集通常是之后才打开。
@@ -87,49 +90,89 @@ private class GlobalFontRuntime(
     private val logger: (String, Throwable?) -> Unit
 ) {
     private val prefs = context.configStore().getFeaturePrefs(GlobalFontFeature.ID)
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val activeDecors = Collections.synchronizedMap(WeakHashMap<Activity, WeakReference<View>>())
     private val originalTextViewFonts = Collections.synchronizedMap(WeakHashMap<TextView, Typeface>())
     private val originalPaintFonts = Collections.synchronizedMap(WeakHashMap<Paint, Typeface>())
-    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key !in setOf(GlobalFontFeature.KEY_ENABLED, GlobalFontFeature.KEY_FONT, GlobalFontFeature.KEY_WEIGHT)) {
-            return@OnSharedPreferenceChangeListener
+
+    private val ours = GeneratedFonts()
+    private val applying = ThreadLocal<Boolean>()
+
+    /** 按实例识别仍在使用的旧字体；回收后移除记录，查找时无需创建弱引用。 */
+    private class GeneratedFonts {
+        private class Entry(typeface: Typeface, queue: ReferenceQueue<Typeface>, val hash: Int) :
+            WeakReference<Typeface>(typeface, queue)
+
+        private val collected = ReferenceQueue<Typeface>()
+        private val entries = SparseArray<MutableList<Entry>>()
+
+        @Synchronized
+        fun contains(typeface: Typeface): Boolean =
+            contains(entries[System.identityHashCode(typeface)], typeface)
+
+        @Synchronized
+        fun add(typeface: Typeface) {
+            while (true) {
+                val entry = collected.poll() as? Entry ?: break
+                val bucket = entries[entry.hash] ?: continue
+                bucket.remove(entry)
+                if (bucket.isEmpty()) entries.remove(entry.hash)
+            }
+            val hash = System.identityHashCode(typeface)
+            val bucket = entries[hash] ?: ArrayList<Entry>(1).also { entries.put(hash, it) }
+            if (!contains(bucket, typeface)) bucket.add(Entry(typeface, collected, hash))
         }
+
+        @Synchronized
+        fun clear() = entries.clear()
+
+        private fun contains(bucket: List<Entry>?, typeface: Typeface): Boolean {
+            if (bucket == null) return false
+            for (index in bucket.indices) {
+                if (bucket[index].get() === typeface) return true
+            }
+            return false
+        }
+    }
+
+    private class PreparedFont(
+        val enabled: Boolean,
+        val path: String,
+        val weight: Int,
+        val custom: Typeface?,
+        val customStyles: Array<Typeface>?
+    ) {
+        val canReplace = enabled && GlobalFontPolicy.shouldReplace(custom != null, weight)
+        val hostFonts = IdentityHashMap<Typeface, Array<Typeface?>>()
+        var hostVariantCount = 0
+    }
+
+    @Volatile private var prepared = PreparedFont(false, "", 0, null, null)
+    @Volatile private var installLogged = false
+    private val replacedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var installed = false
+    private var destroyed = false
+
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        when (key) {
+            null, GlobalFontFeature.KEY_ENABLED, GlobalFontFeature.KEY_FONT, GlobalFontFeature.KEY_WEIGHT -> Unit
+            else -> return@OnSharedPreferenceChangeListener
+        }
+        prepareFont(retryUnavailable = key == GlobalFontFeature.KEY_FONT)
         val roots = synchronized(activeDecors) {
             activeDecors.entries.mapNotNull { (activity, ref) -> ref.get()?.let { activity to it } }
         }
         roots.forEach { (activity, root) -> root.post {
             if (activity.isFinishing || activity.isDestroyed) return@post
-            if (enabled()) refreshExisting(root) else restoreExisting()
+            val font = prepared
+            if (font.enabled) refreshExisting(root, font) else restoreExisting()
         } }
-    }
-    private val cache = ConcurrentHashMap<Long, Typeface>()
-
-    /** 由本功能生成的字体；刷新已有控件时跳过它们，避免反复包裹。 */
-    private val ours: MutableSet<Typeface> =
-        Collections.synchronizedSet(Collections.newSetFromMap(IdentityHashMap()))
-
-    /** 单参 setTypeface 会被两参重载回调，这里的保护避免把字重/斜体覆盖掉。 */
-    private val applying = ThreadLocal<Boolean>()
-
-    @Volatile private var customTypeface: Typeface? = null
-    @Volatile private var customPath = ""
-    @Volatile private var installLogged = false
-    private val replacedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
-    private var installed = false
-
-    private val enabledFlag = HotConfig.flag(
-        GlobalFontFeature.ID,
-        GlobalFontFeature.KEY_ENABLED,
-        GlobalFontFeature.DEFAULT_ENABLED
-    ) {
-        prefs.getBoolean(GlobalFontFeature.KEY_ENABLED, GlobalFontFeature.DEFAULT_ENABLED)
     }
 
     init { prefs.registerOnSharedPreferenceChangeListener(settingsListener) }
 
     fun install(): Boolean {
         if (installed) return true
+        val font = prepareFont()
         var hooked = 0
         val plain = KavaReflector.findMethodRecursive(
             TextView::class.java, "setTypeface", Typeface::class.java
@@ -140,9 +183,10 @@ private class GlobalFontRuntime(
         val paint = KavaReflector.findMethodRecursive(
             Paint::class.java, "setTypeface", Typeface::class.java
         )
-        plain?.let { if (hook(it, TextTypefaceHooker(this))) hooked++ }
-        styled?.let { if (hook(it, StyledTypefaceHooker(this))) hooked++ }
-        paint?.let { if (hook(it, PaintTypefaceHooker(this))) hooked++ }
+        val plainHooker = TypefaceHooker(this, styled = false)
+        plain?.let { if (hook(it, plainHooker)) hooked++ }
+        styled?.let { if (hook(it, TypefaceHooker(this, styled = true))) hooked++ }
+        paint?.let { if (hook(it, plainHooker)) hooked++ }
         // 页面恢复时刷新已存在的控件（微信在 setContentView 后才创建大量 TextView）。
         val resumeHooked = hookHostActivityResume()
         installed = hooked > 0
@@ -151,9 +195,9 @@ private class GlobalFontRuntime(
                 "全局字体：已挂载 TextView.setTypeface ×${if (plain != null) 1 else 0}" +
                     "+${if (styled != null) 1 else 0}、Paint.setTypeface ×${if (paint != null) 1 else 0}" +
                     "、页面刷新 ${if (resumeHooked) "已挂载" else "未命中"}，" +
-                    "开关 ${if (enabledFlag()) "开" else "关"}，" +
-                    "字体 ${prefs.getString(GlobalFontFeature.KEY_FONT, "").orEmpty().ifBlank { "未选择" }}，" +
-                    "字重 ${currentWeight()}",
+                    "开关 ${if (font.enabled) "开" else "关"}，" +
+                    "字体 ${font.path.ifBlank { "未选择" }}，" +
+                    "字重 ${font.weight}",
                 null
             )
         } else {
@@ -186,51 +230,72 @@ private class GlobalFontRuntime(
     }
 
     fun destroy() {
-        installed = false
+        synchronized(this) {
+            installed = false
+            destroyed = true
+            prepared = PreparedFont(false, "", 0, null, null)
+        }
         prefs.unregisterOnSharedPreferenceChangeListener(settingsListener)
         restoreExisting()
         activeDecors.clear()
-        originalTextViewFonts.clear()
-        originalPaintFonts.clear()
-        cache.clear()
         ours.clear()
-        customTypeface = null
-        customPath = ""
         applying.remove()
     }
 
-    private fun enabled(): Boolean = enabledFlag()
-
-    private fun currentWeight(): Int = GlobalFontPolicy.normalizedWeight(
-        prefs.getInt(GlobalFontFeature.KEY_WEIGHT, GlobalFontFeature.DEFAULT_WEIGHT),
-        GlobalFontFeature.WEIGHTS
-    )
-
-    private fun currentFontPath(): String =
-        prefs.getString(GlobalFontFeature.KEY_FONT, "").orEmpty()
-
-    /** 返回要替换成的 Typeface；null 表示这次不动（未开启、未选字体且未调字重）。 */
-    private fun resolve(original: Typeface?, style: Int): Typeface? {
-        val weight = currentWeight()
-        val custom = customTypeface()
-        if (!GlobalFontPolicy.shouldReplace(custom != null, weight)) return null
-        val base = custom ?: original ?: return null
-        // 等宽/装饰字体（代码块、表情专用字体）在没导入自定义字体时不替换。
-        if (custom == null && (original === Typeface.MONOSPACE || original === Typeface.SERIF)) {
-            return null
-        }
-        val key = GlobalFontPolicy.cacheKey(
-            // 不同导入文件必须分开缓存，避免同字重的两个字体串形。
-            baseMarker = if (custom != null) currentFontPath().hashCode() else System.identityHashCode(original),
-            weight = weight,
-            style = style
+    /** 设置更新与页面恢复负责准备素材，setTypeface 只读取已经发布的快照。 */
+    @Synchronized
+    private fun prepareFont(retryUnavailable: Boolean = false): PreparedFont {
+        val previous = prepared
+        if (destroyed) return previous
+        val enabled = prefs.getBoolean(GlobalFontFeature.KEY_ENABLED, GlobalFontFeature.DEFAULT_ENABLED)
+        val path = prefs.getString(GlobalFontFeature.KEY_FONT, "").orEmpty()
+        val weight = GlobalFontPolicy.normalizedWeight(
+            prefs.getInt(GlobalFontFeature.KEY_WEIGHT, GlobalFontFeature.DEFAULT_WEIGHT),
+            GlobalFontFeature.WEIGHTS
         )
-        cache[key]?.let { return it }
-        if (GlobalFontPolicy.shouldEvictCache(cache.size)) cache.clear()
-        val built = buildTypeface(base, weight, style)
-        ours.add(built)
-        cache[key] = built
-        return built
+        val samePath = previous.path == path
+        val shouldLoad = enabled && path.isNotBlank() &&
+            (!samePath || (previous.custom == null && (!previous.enabled || retryUnavailable)))
+        if (!shouldLoad && previous.enabled == enabled && samePath && previous.weight == weight) return previous
+
+        val custom = if (shouldLoad) loadCustomTypeface(path) else if (samePath) previous.custom else null
+        val styles = if (custom != null && enabled) {
+            if (custom === previous.custom && weight == previous.weight && previous.customStyles != null) {
+                previous.customStyles
+            } else {
+                Array(GlobalFontPolicy.STYLE_MASK + 1) { style ->
+                    buildTypeface(custom, weight, style).also { ours.add(it) }
+                }
+            }
+        } else null
+        return PreparedFont(enabled, path, weight, custom, styles).also { prepared = it }
+    }
+
+    private fun resolve(font: PreparedFont, original: Typeface?, style: Int): Typeface? {
+        val targetStyle = GlobalFontPolicy.targetStyle(style)
+        font.customStyles?.let { return it[targetStyle] }
+        val base = original ?: return null
+        // 等宽/装饰字体（代码块、表情专用字体）在没导入自定义字体时不替换。
+        if (base === Typeface.MONOSPACE || base === Typeface.SERIF) return null
+        val cache = font.hostFonts
+        return synchronized(cache) {
+            var variants = cache[base]
+            variants?.get(targetStyle)?.let { return it }
+            if (GlobalFontPolicy.shouldEvictCache(font.hostVariantCount)) {
+                cache.clear()
+                font.hostVariantCount = 0
+                variants = null
+            }
+            if (variants == null) {
+                variants = arrayOfNulls<Typeface>(GlobalFontPolicy.STYLE_MASK + 1)
+                cache[base] = variants
+            }
+            val replacement = buildTypeface(base, font.weight, targetStyle)
+            if (replacement !== base) ours.add(replacement)
+            variants[targetStyle] = replacement
+            font.hostVariantCount++
+            replacement
+        }
     }
 
     private fun buildTypeface(base: Typeface, weight: Int, style: Int): Typeface {
@@ -251,39 +316,27 @@ private class GlobalFontRuntime(
         }.getOrDefault(base)
     }
 
-    /** 懒加载导入字体；路径变了就重建，并把回退链挂上系统字体。 */
-    private fun customTypeface(): Typeface? {
-        val path = currentFontPath()
-        if (path.isBlank()) return null
-        customTypeface?.let { if (customPath == path) return it }
-        synchronized(this) {
-            customTypeface?.let { if (customPath == path) return it }
-            val file = HchatAssetStore.resolve(context.hostContext(), path) ?: run {
-                logger("全局字体：素材不可用 $path", null)
-                null
-            } ?: return null
-            val loaded = runCatching {
-                val raw = Typeface.createFromFile(file)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    // CustomFallbackBuilder 只接受 FontFamily；把导入字体包成 family 后
-                    // 再把系统字体挂成回退，缺字/emoji 才不会变成方块。
-                    runCatching {
-                        val family = FontFamily.Builder(Font.Builder(file).build()).build()
-                        Typeface.CustomFallbackBuilder(family)
-                            .setSystemFallback("sans-serif")
-                            .build()
-                    }.getOrDefault(raw)
-                } else {
-                    raw
-                }
-            }.getOrElse {
-                logger("加载导入字体失败", it)
-                null
-            }
-            customTypeface = loaded
-            customPath = if (loaded != null) path else ""
-            return loaded
+    /** 在准备阶段加载导入字体，并把系统字体挂成缺字与 emoji 的回退。 */
+    private fun loadCustomTypeface(path: String): Typeface? = runCatching {
+        val file = HchatAssetStore.resolve(context.hostContext(), path)
+        if (file == null) {
+            logger("全局字体：素材不可用 $path", null)
+            return null
         }
+        val raw = Typeface.createFromFile(file)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val family = FontFamily.Builder(Font.Builder(file).build()).build()
+                Typeface.CustomFallbackBuilder(family)
+                    .setSystemFallback("sans-serif")
+                    .build()
+            }.getOrDefault(raw)
+        } else {
+            raw
+        }
+    }.getOrElse {
+        logger("加载导入字体失败", it)
+        null
     }
 
     /** 页面恢复时记住 decor；设置页同 Activity 改配置也可主动刷新，不必切 Activity。 */
@@ -291,16 +344,13 @@ private class GlobalFontRuntime(
         val owner = activity ?: return
         val root = owner.window?.decorView ?: return
         activeDecors[owner] = WeakReference(root)
-        if (enabled()) refreshExisting(root) else restoreExisting()
+        val font = prepareFont()
+        if (font.enabled) refreshExisting(root, font) else restoreExisting()
     }
 
     /** 刷新已有控件：沿用最初原生 Typeface，避免多次更换时把旧模块字体当作新基底。 */
-    fun refreshExisting(root: View?) {
-        if (root == null) return
-        val isEnabled = enabled()
-        val custom = if (isEnabled) customTypeface() else null
-        val weight = currentWeight()
-        val canReplace = isEnabled && GlobalFontPolicy.shouldReplace(custom != null, weight)
+    private fun refreshExisting(root: View, font: PreparedFont) {
+        val canReplace = font.canReplace
         val visited = HashSet<View>()
         val stack = ArrayDeque<View>()
         stack.addLast(root)
@@ -313,16 +363,18 @@ private class GlobalFontRuntime(
             }
             if (view is TextView) {
                 val current = view.typeface
-                val original = originalTextViewFonts[view] ?: current
-                if (original != null && (current == null || !ours.contains(current))) rememberOriginal(view, original)
-                val base = originalTextViewFonts[view] ?: original
+                val remembered = originalTextViewFonts[view]
+                val base = remembered ?: current
                 val replacement = if (canReplace && base != null) {
-                    runCatching { resolve(base, current?.style ?: base.style) }.getOrNull()
+                    resolve(font, base, current?.style ?: base.style)
                 } else null
                 if (replacement != null && current !== replacement) {
+                    if (remembered == null && current != null && !ours.contains(current)) {
+                        rememberOriginal(view, current)
+                    }
                     if (applyToTextView(view, replacement)) changed++
-                } else if (!canReplace && base != null && current != base) {
-                    if (applyToTextView(view, base)) changed++
+                } else if (!canReplace && remembered != null) {
+                    if (current != remembered && applyToTextView(view, remembered)) changed++
                     originalTextViewFonts.remove(view)
                 }
             }
@@ -373,70 +425,36 @@ private class GlobalFontRuntime(
             logger("刷新控件字体失败", error)
             return false
         } finally {
-            if (previous == null) applying.remove() else applying.set(previous)
+            applying.set(previous)
         }
     }
 
-    private fun isApplying(): Boolean = applying.get() == true
-
-    private class TextTypefaceHooker(private val runtime: GlobalFontRuntime) : XposedInterface.Hooker {
+    private class TypefaceHooker(
+        private val runtime: GlobalFontRuntime,
+        private val styled: Boolean
+    ) : XposedInterface.Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
-            if (!runtime.enabled() || runtime.isApplying()) return chain.proceed()
-            val original = chain.args.getOrNull(0) as? Typeface
-            if (original != null && runtime.oursContains(original)) return chain.proceed()
-            val view = chain.thisObject as? TextView
-            if (view != null && original != null) runtime.rememberOriginal(view, original)
-            val replacement = runCatching { runtime.resolve(original, Typeface.NORMAL) }.getOrNull()
-                ?: return chain.proceed()
-            val args = chain.args.toTypedArray()
-            args[0] = replacement
-            val previous = runtime.beginApply()
-            return try {
-                chain.proceed(args)
-            } finally {
-                runtime.endApply(previous)
+            val font = runtime.prepared
+            if (!font.canReplace || runtime.applying.get() == true) return chain.proceed()
+            val original = chain.getArg(0) as? Typeface
+            if (original != null && runtime.ours.contains(original)) return chain.proceed()
+            val styleArg = if (styled) chain.getArg(1) else null
+            val style = (styleArg as? Number)?.toInt() ?: Typeface.NORMAL
+            val replacement = runtime.resolve(font, original, style) ?: return chain.proceed()
+            if (replacement === original) return chain.proceed()
+            if (original != null) {
+                when (val owner = chain.thisObject) {
+                    is TextView -> runtime.rememberOriginal(owner, original)
+                    is Paint -> runtime.rememberOriginal(owner, original)
+                }
             }
-        }
-    }
-
-    private class StyledTypefaceHooker(private val runtime: GlobalFontRuntime) : XposedInterface.Hooker {
-        override fun intercept(chain: XposedInterface.Chain): Any? {
-            if (!runtime.enabled() || runtime.isApplying()) return chain.proceed()
-            val original = chain.args.getOrNull(0) as? Typeface
-            if (original != null && runtime.oursContains(original)) return chain.proceed()
-            val view = chain.thisObject as? TextView
-            if (view != null && original != null) runtime.rememberOriginal(view, original)
-            val style = (chain.args.getOrNull(1) as? Number)?.toInt() ?: Typeface.NORMAL
-            val replacement = runCatching { runtime.resolve(original, style) }.getOrNull()
-                ?: return chain.proceed()
-            val args = chain.args.toTypedArray()
-            args[0] = replacement
-            // 两参重载内部还会回调单参 setTypeface；期间屏蔽替换，保住字重/斜体。
-            val previous = runtime.beginApply()
+            // 两参重载会再调用单参 setTypeface，期间屏蔽替换以保留字重与斜体。
+            runtime.applying.set(true)
             return try {
-                chain.proceed(args)
+                if (styled) chain.proceed(arrayOf(replacement, styleArg))
+                else chain.proceed(arrayOf(replacement))
             } finally {
-                runtime.endApply(previous)
-            }
-        }
-    }
-
-    private class PaintTypefaceHooker(private val runtime: GlobalFontRuntime) : XposedInterface.Hooker {
-        override fun intercept(chain: XposedInterface.Chain): Any? {
-            if (!runtime.enabled() || runtime.isApplying()) return chain.proceed()
-            val original = chain.args.getOrNull(0) as? Typeface
-            if (original != null && runtime.oursContains(original)) return chain.proceed()
-            val paint = chain.thisObject as? Paint
-            if (paint != null && original != null) runtime.rememberOriginal(paint, original)
-            val replacement = runCatching { runtime.resolve(original, Typeface.NORMAL) }.getOrNull()
-                ?: return chain.proceed()
-            val args = chain.args.toTypedArray()
-            args[0] = replacement
-            val previous = runtime.beginApply()
-            return try {
-                chain.proceed(args)
-            } finally {
-                runtime.endApply(previous)
+                runtime.applying.set(false)
             }
         }
     }
@@ -449,18 +467,6 @@ private class GlobalFontRuntime(
             }.onFailure { runtime.logRefreshFailure(it) }
             return result
         }
-    }
-
-    fun oursContains(typeface: Typeface): Boolean = ours.contains(typeface)
-
-    fun beginApply(): Boolean? {
-        val previous = applying.get()
-        applying.set(true)
-        return previous
-    }
-
-    fun endApply(previous: Boolean?) {
-        if (previous == null) applying.remove() else applying.set(previous)
     }
 
     fun logRefreshFailure(error: Throwable) {

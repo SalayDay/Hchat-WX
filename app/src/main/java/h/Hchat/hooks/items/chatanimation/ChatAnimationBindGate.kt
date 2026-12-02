@@ -29,7 +29,10 @@ package h.Hchat.hooks.items.chatanimation
  *
  * 新消息插入后，如果最新一行当时不在屏幕内（用户翻着旧消息），RecyclerView 可能
  * 根本不绑定它。为了避免「以后某次滚动时才突然补一个动画」，调用方在一次布局结束后
- * 调用 [expirePending]；只有同一轮布局里的绑定才有机会拿到动画。
+ * 调用 [expirePending]，或让 [pendingExpired] 按时间把它丢掉。
+ *
+ * 该类只保存「条目数 / 待播状态 / 首次观测时刻」三个标量，不含任何 Android 依赖，
+ * 可以在 JVM 单测里直接覆盖。
  */
 internal class ChatAnimationBindGate(
     /** 允许触发入场动画的最大条目增量；一次加载历史会远超这个值。 */
@@ -49,45 +52,98 @@ internal class ChatAnimationBindGate(
     /** 已经观察到条目增长，正在等「最新一行」绑定。 */
     private var pendingInsert = false
 
-    fun onBind(position: Int, count: Int): Decision {
+    /** 首次观测时刻（调用方时钟，毫秒）；0 表示尚未记录。 */
+    private var firstSeen = 0L
+
+    /** 进入待播状态的时刻；0 表示当前没有待播状态。 */
+    private var pendingSince = 0L
+
+    /** 滚动期间观测到过绑定，滚动停下后需要重新对齐基线。 */
+    private var scrollDirty = false
+
+    fun onBind(position: Int, count: Int, now: Long = 0L): Decision {
         if (count <= 0) {
             lastCount = count
             pendingInsert = false
+            pendingSince = 0L
             return Decision.RESET
         }
         if (lastCount < 0) {
             // 首次填充（打开聊天）：整屏都是「新增」，不做整屏动画，只记录基线。
             lastCount = count
             pendingInsert = false
+            pendingSince = 0L
             return Decision.RESET
         }
         if (count < lastCount) {
             // 撤回 / 删除：条目变少不可能是新消息入场。
             lastCount = count
             pendingInsert = false
+            pendingSince = 0L
             return Decision.RESET
         }
         if (count > lastCount) {
             val growth = count - lastCount
             lastCount = count
             pendingInsert = growth <= maxGrowthForInsert
+            pendingSince = if (pendingInsert && now > 0L) now else 0L
         }
         if (!pendingInsert) return Decision.RESET
-        if (position != count - 1) return Decision.RESET
+        // 只认列表底部两行：末位是「最新一行」，倒数第二行是气泡尚未测量到末位时的落点。
+        if (position < count - 2) return Decision.RESET
         pendingInsert = false
+        pendingSince = 0L
         return Decision.ANIMATE
     }
 
     /** 一轮布局结束（或 View 已脱离）后丢弃未兑现的入场机会。 */
     fun expirePending() {
         pendingInsert = false
+        pendingSince = 0L
     }
 
     fun hasPendingInsert(): Boolean = pendingInsert
 
+    /** 待播状态是否已经超时；没有时间戳（单测/旧调用）时按未超时处理。 */
+    fun pendingExpired(now: Long, ttl: Long): Boolean =
+        pendingInsert && pendingSince > 0L && now - pendingSince > ttl
+
+    fun lastCount(): Int = lastCount
+
+    /** 首次观测时刻，供调用方判断「刚进聊天页」的静默窗口。 */
+    fun firstSeenAt(): Long = firstSeen
+
+    /**
+     * 首屏批量绑定期间只对齐基线：记录首次观测时刻、同步条目数并清掉待播状态。
+     */
+    fun align(count: Int, now: Long) {
+        if (firstSeen == 0L && now > 0L) firstSeen = now
+        if (count >= 0) lastCount = count
+        pendingInsert = false
+        pendingSince = 0L
+        scrollDirty = false
+    }
+
+    /** 滚动中发生绑定：不播动画，只记下“滚动结束后要重新对齐”。 */
+    fun markScrolling() {
+        scrollDirty = true
+        pendingInsert = false
+        pendingSince = 0L
+    }
+
+    /** 取出并清除“滚动脏”标记：返回 true 表示调用方要重新对齐基线。 */
+    fun consumeScrollReset(): Boolean {
+        if (!scrollDirty) return false
+        scrollDirty = false
+        return true
+    }
+
     fun reset() {
         lastCount = -1
         pendingInsert = false
+        pendingSince = 0L
+        firstSeen = 0L
+        scrollDirty = false
     }
 
     companion object {

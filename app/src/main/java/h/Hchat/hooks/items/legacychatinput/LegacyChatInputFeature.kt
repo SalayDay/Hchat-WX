@@ -13,9 +13,9 @@ class LegacyChatInputFeature : BaseFeature() {
 
     override fun name(): String = "恢复旧版聊天输入框"
 
-    override fun onFeatureInit(context: FeatureContext) {
-        registerSettingsProvider(LegacyChatInputSettingsProvider())
-    }
+    override fun settingsProviders(): List<h.Hchat.ui.FeatureSettingsProvider> = listOf(
+        LegacyChatInputSettingsProvider()
+    )
 
     override fun onFeatureInstall(context: FeatureContext) {
         val hostRuntime = context.hostRuntime()
