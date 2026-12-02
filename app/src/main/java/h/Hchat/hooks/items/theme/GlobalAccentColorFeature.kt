@@ -128,6 +128,25 @@ private class GlobalAccentColorRuntime(
      */
     @Volatile private var accentList = ColorStateList.valueOf(GlobalAccentColorSettings.NATIVE_GREEN)
 
+    /**
+     * `ColorStateList.valueOf` 的重入保护。
+     *
+     * 值本身是线程局部的：同一个线程在 Hook 内又触发 valueOf（例如框架内部构造列表）
+     * 时直接放行原方法，绝不再次套用强调色，也就不可能递归。
+     */
+    private val colorStateListDepth = ThreadLocal.withInitial { 0 }
+
+    fun enterColorStateList(): Boolean {
+        val depth = colorStateListDepth.get() ?: 0
+        if (depth > 0) return false
+        colorStateListDepth.set(1)
+        return true
+    }
+
+    fun exitColorStateList() {
+        colorStateListDepth.set(0)
+    }
+
     @Volatile private var installed = false
 
     private val settingsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -226,11 +245,27 @@ private class GlobalAccentColorRuntime(
         override fun intercept(chain: XposedInterface.Chain): Any? {
             val original = (chain.getArg(0) as? Number)?.toInt() ?: return chain.proceed()
             val mapped = runtime.mapColor(original) ?: return chain.proceed()
-            // 命中时直接复用预建实例；alpha 与强调色不一致时再建一次并回填，仍只有一份。
+            // 6.7.7.93 闪退根因：这里曾经调用 ColorStateList.valueOf(mapped) 去构造返回值，
+            // 而本 Hooker 挂的正是 valueOf 本身 —— 每次构造都会重新进入本方法，
+            // 递归到 ART 栈耗尽（tombstone 里几百帧同一 PC 的 stack overflow）。
+            // 现在只允许通过 chain.proceed 调“原方法”来构造，并把结果缓存，
+            // 任何时候都不会在本 Hook 内再次直接调用 valueOf。
             if (mapped == runtime.accentArgb) return runtime.accentList
-            runtime.accentList = ColorStateList.valueOf(mapped)
-            runtime.accentArgb = mapped
-            return runtime.accentList
+            if (!runtime.enterColorStateList()) return chain.proceed()
+            return try {
+                val built = chain.proceed(arrayOf<Any?>(mapped)) as? ColorStateList
+                if (built == null) {
+                    chain.proceed()
+                } else {
+                    runtime.accentList = built
+                    runtime.accentArgb = mapped
+                    built
+                }
+            } catch (error: Throwable) {
+                chain.proceed()
+            } finally {
+                runtime.exitColorStateList()
+            }
         }
     }
 
